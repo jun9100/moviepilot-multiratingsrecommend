@@ -1,0 +1,464 @@
+from __future__ import annotations
+
+import asyncio
+import importlib
+import json
+import sys
+import types
+from enum import Enum
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, Generic, Optional, TypeVar
+
+import pytest
+from pydantic import BaseModel
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+V3_PLUGINS_ROOT = REPO_ROOT / "plugins.v3"
+
+
+class _FakeMediaInfo:
+    def __init__(self, **kwargs: Any) -> None:
+        self.media_source = kwargs.get("media_source")
+        self.media_id = kwargs.get("media_id")
+        self.type = kwargs.get("type")
+        self.title = kwargs.get("title")
+        self.original_title = kwargs.get("original_title")
+        self.en_title = kwargs.get("en_title")
+        self.names = kwargs.get("names", [])
+        self.year = kwargs.get("year")
+        self.season = kwargs.get("season")
+        self.tmdb_id = kwargs.get("tmdb_id")
+        self.douban_id = kwargs.get("douban_id")
+        self.imdb_id = kwargs.get("imdb_id")
+        self.bangumi_id = kwargs.get("bangumi_id")
+        self.vote_average = kwargs.get("vote_average")
+        self.vote_count = kwargs.get("vote_count")
+        self.release_date = kwargs.get("release_date")
+        self.first_air_date = kwargs.get("first_air_date")
+        self.overview = kwargs.get("overview", "")
+        self.tagline = kwargs.get("tagline", "")
+        self.douban_info = kwargs.get("douban_info")
+        self.bangumi_info = kwargs.get("bangumi_info")
+
+    def to_dict(self) -> dict[str, Any]:
+        return dict(self.__dict__)
+
+    def from_dict(self, data: dict[str, Any]) -> None:
+        self.__dict__.update(data)
+
+    def set_douban_info(self, info: dict[str, Any]) -> None:
+        self.douban_info = info
+        if info.get("id"):
+            self.douban_id = str(info["id"])
+
+    def set_bangumi_info(self, info: dict[str, Any]) -> None:
+        self.bangumi_info = info
+        if info.get("id"):
+            self.bangumi_id = int(info["id"])
+
+
+class _FakeMusicInfo:
+    def __init__(self, **kwargs: Any) -> None:
+        self.media_source = kwargs.get("media_source")
+        self.media_id = kwargs.get("media_id")
+        self.title = kwargs.get("title", "Track")
+        self.type = kwargs.get("type")
+
+
+def _ensure_stub_host(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    for name in list(sys.modules):
+        if name == "app.plugins.multiratingsrecommend" or name.startswith("app.plugins.multiratingsrecommend."):
+            monkeypatch.delitem(sys.modules, name, raising=False)
+
+    state = SimpleNamespace(
+        tmdb_info_calls=[],
+        convert_calls=[],
+        cache_clears=[],
+        modules={},
+    )
+
+    if "app.schemas.response" in sys.modules and "app.sdk.plugin" in sys.modules and "app.chain.media" in sys.modules:
+        return state
+
+    T = TypeVar("T")
+
+    class Response(BaseModel, Generic[T]):
+        success: bool
+        message: str = ""
+        data: Optional[T] = None
+
+    class MediaType(Enum):
+        MOVIE = "电影"
+        TV = "电视剧"
+        MUSIC = "音乐"
+        UNKNOWN = "未知"
+
+    class MediaSource(str, Enum):
+        TMDB = "themoviedb"
+        Douban = "douban"
+        Bangumi = "bangumi"
+        AniList = "anilist"
+        IMDb = "imdb"
+        MusicBrainz = "musicbrainz"
+        TheAudioDB = "theaudiodb"
+        DoubanMusic = "doubanmusic"
+
+        @classmethod
+        def _missing_(cls, value: object) -> Optional["MediaSource"]:
+            if not isinstance(value, str):
+                return None
+            norm = value.strip().casefold()
+            return {"tmdb": cls.TMDB}.get(norm)
+
+    class ActionExecution(BaseModel):
+        action: Optional[str] = None
+        result: Optional[bool] = None
+        message: Optional[str] = None
+
+    class _Logger:
+        def info(self, *_a: Any, **_kw: Any) -> None:
+            pass
+
+        def warning(self, *_a: Any, **_kw: Any) -> None:
+            pass
+
+        def error(self, *_a: Any, **_kw: Any) -> None:
+            pass
+
+        def debug(self, *_a: Any, **_kw: Any) -> None:
+            pass
+
+    class _FakeModuleManager:
+        def get_running_modules(self, method: str):
+            return list(state.modules.get(method, []))
+
+    class _FakePluginBase:
+        def __init__(self) -> None:
+            self._data: dict[str, Any] = {}
+            self.chain = SimpleNamespace(modulemanager=_FakeModuleManager())
+
+        def update_config(self, _conf: dict[str, Any]) -> None:
+            pass
+
+        def save_data(self, key: str, value: Any) -> None:
+            self._data[key] = value
+
+        def get_data(self, key: str) -> Any:
+            return self._data.get(key)
+
+        def del_data(self, key: str) -> None:
+            self._data.pop(key, None)
+
+        def get_data_path(self) -> Path:
+            return REPO_ROOT / ".pytest_tmp_mrr"
+
+    class _FakeMediaChain:
+        async def async_tmdb_info(self, tmdbid: int, mtype: Any, season: Optional[int] = None):
+            state.tmdb_info_calls.append((tmdbid, mtype, season))
+            return {"id": tmdbid, "vote_average": 8.4, "external_ids": {"imdb_id": "tt1234567"}}
+
+        async def async_convert_media_identity(
+            self,
+            target_source: Any,
+            media_source: Any,
+            media_id: str,
+            mtype: Any = None,
+            season: Optional[int] = None,
+        ):
+            state.convert_calls.append((target_source, media_source, media_id, mtype, season))
+            if target_source == MediaSource.TMDB and media_source == MediaSource.AniList:
+                return {"id": 999, "vote_average": 8.1}
+            return None
+
+        async def async_douban_info(self, doubanid: str, mtype: Any = None, raise_exception: bool = False):
+            return None
+
+        async def async_bangumi_info(self, bangumiid: int):
+            return {"id": bangumiid, "name": "Test Anime"}
+
+        async def async_match_tmdbinfo(self, name: str, mtype: Any = None, year: Any = None, season: Any = None):
+            return None
+
+    class _FakeRecommendChain:
+        @staticmethod
+        def anilist_trending():
+            pass
+
+        anilist_trending.cache_clear = lambda: state.cache_clears.append("anilist_trending")
+
+    class _AsyncRequestUtils:
+        def __init__(self, **_kwargs: Any) -> None:
+            pass
+
+    def normalize_media_source(value: Any):
+        if isinstance(value, MediaSource):
+            return value
+        if not isinstance(value, str):
+            return None
+        try:
+            return MediaSource(value.strip().casefold())
+        except ValueError:
+            return None
+
+    def resolve_media_identity(media: Any = None, media_source: Any = None, media_id: Any = None):
+        src = media_source if media_source is not None else getattr(media, "media_source", None)
+        mid = media_id if media_id is not None else getattr(media, "media_id", None)
+        norm = normalize_media_source(src)
+        if not norm or mid in (None, "", 0, "0"):
+            return None, None
+        return norm, str(mid).strip()
+
+    def _pkg(name: str, is_plugins: bool = False) -> types.ModuleType:
+        mod = types.ModuleType(name)
+        mod.__path__ = [str(V3_PLUGINS_ROOT)] if is_plugins else []
+        monkeypatch.setitem(sys.modules, name, mod)
+        return mod
+
+    _pkg("app")
+    _pkg("app.chain")
+    _pkg("app.schemas")
+    _pkg("app.sdk")
+    _pkg("app.plugins", is_plugins=True)
+
+    mc_mod = types.ModuleType("app.chain.media")
+    mc_mod.MediaChain = _FakeMediaChain
+    monkeypatch.setitem(sys.modules, "app.chain.media", mc_mod)
+
+    rc_mod = types.ModuleType("app.chain.recommend")
+    rc_mod.RecommendChain = _FakeRecommendChain
+    monkeypatch.setitem(sys.modules, "app.chain.recommend", rc_mod)
+
+    resp_mod = types.ModuleType("app.schemas.response")
+    resp_mod.Response = Response
+    monkeypatch.setitem(sys.modules, "app.schemas.response", resp_mod)
+
+    types_mod = types.ModuleType("app.schemas.types")
+    types_mod.MediaSource = MediaSource
+    types_mod.MediaType = MediaType
+    monkeypatch.setitem(sys.modules, "app.schemas.types", types_mod)
+
+    wf_mod = types.ModuleType("app.schemas.workflow")
+    wf_mod.ActionExecution = ActionExecution
+    monkeypatch.setitem(sys.modules, "app.schemas.workflow", wf_mod)
+
+    log_mod = types.ModuleType("app.sdk.logging")
+    log_mod.logger = _Logger()
+    monkeypatch.setitem(sys.modules, "app.sdk.logging", log_mod)
+
+    media_mod = types.ModuleType("app.sdk.media")
+    media_mod.MediaInfo = _FakeMediaInfo
+    media_mod.MusicInfo = _FakeMusicInfo
+    media_mod.normalize_media_source = normalize_media_source
+    media_mod.resolve_media_identity = resolve_media_identity
+    monkeypatch.setitem(sys.modules, "app.sdk.media", media_mod)
+
+    net_mod = types.ModuleType("app.sdk.network")
+    net_mod.AsyncRequestUtils = _AsyncRequestUtils
+    monkeypatch.setitem(sys.modules, "app.sdk.network", net_mod)
+
+    plugin_mod = types.ModuleType("app.sdk.plugin")
+    plugin_mod._PluginBase = _FakePluginBase
+    monkeypatch.setitem(sys.modules, "app.sdk.plugin", plugin_mod)
+
+    return state
+
+
+def _load_plugin(monkeypatch: pytest.MonkeyPatch, config: dict[str, Any] | None = None):
+    state = _ensure_stub_host(monkeypatch)
+    mod = importlib.import_module("app.plugins.multiratingsrecommend")
+    plugin = mod.MultiRatingsRecommend()
+    cfg = {
+        "enable": True,
+        "enable_douban": False,
+        "enable_imdb": False,
+        "prewarm_list_cache_on_startup": False,
+    }
+    if config:
+        cfg.update(config)
+    plugin.init_plugin(cfg)
+    return mod, plugin, state
+
+
+def test_metadata_version_and_icon_sync(monkeypatch: pytest.MonkeyPatch) -> None:
+    _mod, plugin, _state = _load_plugin(monkeypatch)
+    try:
+        pkg_v3 = json.loads((REPO_ROOT / "package.v3.json").read_text(encoding="utf-8"))["MultiRatingsRecommend"]
+        pkg_v2 = json.loads((REPO_ROOT / "package.v2.json").read_text(encoding="utf-8"))["MultiRatingsRecommend"]
+
+        assert plugin.plugin_version == "3.1.0"
+        assert plugin.plugin_icon == pkg_v3["icon"] == "Moviepilot_A.png"
+        assert pkg_v3["version"] == plugin.plugin_version
+        assert pkg_v3["system_version"] == ">=3.0.0"
+        assert list(pkg_v3["history"].keys())[:2] == ["v3.1.0", "v3.0.0"]
+        assert pkg_v2.get("v3") is False
+        assert plugin._workflow_auto_filter_enable is False
+    finally:
+        plugin.close()
+
+
+def test_rating_priority_and_tagline_baseline(monkeypatch: pytest.MonkeyPatch) -> None:
+    _mod, plugin, _state = _load_plugin(monkeypatch)
+    try:
+        assert plugin._select_primary_rating({"TMDB": 8.2, "豆瓣": 6.4, "IMDb": 7.5, "Bangumi": 7.0}) == 6.4
+        assert plugin._select_primary_rating({"TMDB": 5.5, "豆瓣": 7.8, "IMDb": 7.5}) == 5.5
+        assert plugin._select_primary_rating({"IMDb": 7.9, "Bangumi": 8.8}) == 7.9
+        assert plugin._select_primary_rating({"Bangumi": 8.8}) == 8.8
+
+        ordered = plugin._display_ratings({"Bangumi": 8.8, "IMDb": 7.9, "豆瓣": 6.4, "TMDB": 8.2})
+        assert [label for label, _ in ordered] == ["TMDB", "豆瓣", "IMDb", "Bangumi"]
+        assert plugin._merge_rating_tagline(ordered) == "TMDB 8.2 / 豆瓣 6.4 / IMDb 7.9 / Bangumi 8.8"
+    finally:
+        plugin.close()
+
+
+def test_douban_recognize_uses_v3_media_identity(monkeypatch: pytest.MonkeyPatch) -> None:
+    _mod, plugin, state = _load_plugin(monkeypatch, {"enable_douban": True, "enable_douban_web_fallback": False})
+    try:
+        MediaSource = sys.modules["app.schemas.types"].MediaSource
+        MediaType = sys.modules["app.schemas.types"].MediaType
+        captured: list[dict[str, Any]] = []
+
+        class _FakeDoubanMod:
+            def get_priority(self) -> int:
+                return 10
+
+            async def async_recognize_media(self, media_source=None, media_id=None, mtype=None, cache=True):
+                captured.append(
+                    {"media_source": media_source, "media_id": media_id, "mtype": mtype, "cache": cache}
+                )
+                return _FakeMediaInfo(douban_info={"id": "1295644", "rating": {"value": 9.4}})
+
+        state.modules["async_recognize_media"] = [_FakeDoubanMod()]
+        info = asyncio.run(plugin._get_douban_info_by_id("1295644", MediaType.MOVIE, allow_web_fallback=False))
+        assert info is not None
+        assert info["rating"]["value"] == 9.4
+        assert captured == [
+            {"media_source": MediaSource.Douban, "media_id": "1295644", "mtype": MediaType.MOVIE, "cache": False}
+        ]
+    finally:
+        plugin.close()
+
+
+def test_fallback_media_item_accepts_v3_kwargs(monkeypatch: pytest.MonkeyPatch) -> None:
+    _mod, plugin, _state = _load_plugin(monkeypatch)
+    try:
+        MediaSource = sys.modules["app.schemas.types"].MediaSource
+        MediaType = sys.modules["app.schemas.types"].MediaType
+        res = asyncio.run(
+            plugin._fallback_media_item(
+                None,
+                media_source=MediaSource.Bangumi,
+                media_id="424242",
+                mtype=MediaType.TV,
+            )
+        )
+        assert res is not None
+        assert res.bangumi_id == 424242
+    finally:
+        plugin.close()
+
+
+def test_music_passthrough_and_kwargs_filtering(monkeypatch: pytest.MonkeyPatch) -> None:
+    _mod, plugin, state = _load_plugin(monkeypatch)
+    try:
+        MediaSource = sys.modules["app.schemas.types"].MediaSource
+        MediaType = sys.modules["app.schemas.types"].MediaType
+        track = _FakeMusicInfo(media_source=MediaSource.MusicBrainz, media_id="mb-1", type=MediaType.MUSIC)
+
+        class _StrictMod:
+            def get_priority(self) -> int:
+                return 1
+
+            async def async_recognize_media(self, media_source=None, media_id=None, mtype=None):
+                return track
+
+            async def async_anilist_trending(self, page: int = 1, count: int = 20):
+                return [track]
+
+        state.modules["async_recognize_media"] = [_StrictMod()]
+        state.modules["async_anilist_trending"] = [_StrictMod()]
+
+        # Extra raise_exception kwarg is filtered cleanly without TypeError
+        got_item = asyncio.run(
+            plugin._handle_async_media_item(
+                "async_recognize_media",
+                media_source=MediaSource.MusicBrainz,
+                media_id="mb-1",
+                mtype=MediaType.MUSIC,
+                raise_exception=False,
+            )
+        )
+        assert got_item is track
+
+        got_list = asyncio.run(
+            plugin._handle_async_media_list(
+                "async_anilist_trending",
+                page=1,
+                count=20,
+                raise_exception=False,
+            )
+        )
+        assert isinstance(got_list, tuple)
+        assert got_list == (track,)
+    finally:
+        plugin.close()
+
+
+def test_anilist_module_registration_and_tmdb_conversion(monkeypatch: pytest.MonkeyPatch) -> None:
+    _mod, plugin, state = _load_plugin(monkeypatch)
+    try:
+        MediaSource = sys.modules["app.schemas.types"].MediaSource
+        MediaType = sys.modules["app.schemas.types"].MediaType
+        modules = plugin.get_module()
+        for name in (
+            "anilist_trending",
+            "async_anilist_trending",
+            "anilist_popular_this_season",
+            "async_anilist_discover",
+            "anilist_recommendations",
+            "async_anilist_person_credits",
+        ):
+            assert name in modules
+
+        media = _FakeMediaInfo(
+            media_source=MediaSource.AniList,
+            media_id="154587",
+            type=MediaType.TV,
+            title="Frieren",
+        )
+        detail = asyncio.run(plugin._resolve_tmdb_detail(media))
+        assert detail is not None
+        assert detail["id"] == 999
+        assert (MediaSource.TMDB, MediaSource.AniList, "154587", MediaType.TV, None) in state.convert_calls
+        assert (999, MediaType.TV, None) in state.tmdb_info_calls
+    finally:
+        plugin.close()
+
+
+def test_api_envelope_contracts_and_lifecycle(monkeypatch: pytest.MonkeyPatch) -> None:
+    _mod, plugin, _state = _load_plugin(monkeypatch)
+    apis = {item["path"]: item for item in plugin.get_api()}
+    for path in ("/imdb/status", "/imdb/rebuild", "/imdb/unblock"):
+        assert apis[path]["auth"] == "apikey"
+        assert "response_model" in apis[path]
+
+    status = plugin.api_imdb_status()
+    assert status.success is True
+    assert isinstance(status.data, dict)
+
+    unblock = plugin.api_imdb_unblock()
+    assert unblock.success is True
+    assert isinstance(unblock.data, dict)
+
+    # Tuple-based cache key is hashable and stable across page defaults
+    k1 = plugin._build_list_cache_key("tmdb_trending", (), {})
+    k2 = plugin._build_list_cache_key("tmdb_trending", (), {"page": 1})
+    assert isinstance(k1, tuple)
+    assert k1 == k2
+
+    # Shared runner starts and stops cleanly
+    assert plugin._run_async(asyncio.sleep(0, result="ok")) == "ok"
+    thread = plugin._shared_runner._thread
+    plugin.close()
+    assert thread is None or not thread.is_alive()

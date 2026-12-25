@@ -1,34 +1,155 @@
+from __future__ import annotations
+
 import asyncio
+import functools
 import gzip
 import inspect
 import json
 import re
 import sqlite3
+import sys
 import time
+from collections import deque
+from concurrent.futures import Future as ConcurrentFuture
+from contextvars import ContextVar
 from datetime import date, datetime
+from itertools import islice
 from pathlib import Path
 from threading import Lock, Thread
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Awaitable, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import quote_plus
 
 from fastapi.concurrency import run_in_threadpool
 
 from app.chain.media import MediaChain
 from app.chain.recommend import RecommendChain
+from app.schemas.response import Response
 from app.schemas.types import MediaSource, MediaType
 from app.schemas.workflow import ActionExecution
 from app.sdk.logging import logger
-from app.sdk.media import MediaInfo
+from app.sdk.media import (
+    MediaInfo,
+    MusicInfo,
+    normalize_media_source,
+    resolve_media_identity,
+)
 from app.sdk.network import AsyncRequestUtils
 from app.sdk.plugin import _PluginBase
-from app.modules.themoviedb.tmdbapi import TmdbApi
+
+
+class _SharedAsyncRunner:
+    """单个插件实例复用的后台 asyncio 事件循环，避免每次同步入口重复创建 loop。"""
+
+    def __init__(self, name: str = "mp-mrr-v3-loop") -> None:
+        self._name = name
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._thread: Optional[Thread] = None
+        self._lock = Lock()
+
+    def _ensure_started(self) -> asyncio.AbstractEventLoop:
+        loop = self._loop
+        if loop is not None and not loop.is_closed():
+            return loop
+        with self._lock:
+            loop = self._loop
+            if loop is not None and not loop.is_closed():
+                return loop
+            loop = asyncio.new_event_loop()
+            thread = Thread(target=loop.run_forever, daemon=True, name=self._name)
+            thread.start()
+            self._loop = loop
+            self._thread = thread
+            return loop
+
+    def run(self, awaitable: Awaitable[Any]) -> Any:
+        """在后台循环执行协程并阻塞等待结果。"""
+        loop = self._ensure_started()
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is loop:
+            raise RuntimeError(
+                "_SharedAsyncRunner.run() called from inside its own loop; "
+                "use `await` directly instead."
+            )
+        return asyncio.run_coroutine_threadsafe(awaitable, loop).result()
+
+    def submit(self, awaitable: Awaitable[Any]) -> ConcurrentFuture:
+        """在后台循环投递异步任务并返回 Future。"""
+        loop = self._ensure_started()
+        return asyncio.run_coroutine_threadsafe(awaitable, loop)
+
+    def stop(self) -> None:
+        """安全停止后台循环并等待守护线程退出。"""
+        with self._lock:
+            loop = self._loop
+            thread = self._thread
+            self._loop = None
+            self._thread = None
+        if loop is None or loop.is_closed():
+            return
+        try:
+            loop.call_soon_threadsafe(loop.stop)
+        except RuntimeError:
+            pass
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=2.0)
+        try:
+            loop.close()
+        except Exception:
+            pass
+
+
+_WORKFLOW_FETCH_ACTIVE: ContextVar[bool] = ContextVar(
+    "mrr_v3_workflow_fetch_active", default=False
+)
+_FETCH_MEDIAS_WRAPPED = False
+_FETCH_MEDIAS_WRAP_LOCK = Lock()
+
+
+def _install_fetch_medias_marker() -> None:
+    """包装 FetchMediasAction.execute 一次，在工作流拉取阶段标记 ContextVar。"""
+    global _FETCH_MEDIAS_WRAPPED
+    if _FETCH_MEDIAS_WRAPPED:
+        return
+    with _FETCH_MEDIAS_WRAP_LOCK:
+        if _FETCH_MEDIAS_WRAPPED:
+            return
+        try:
+            from app.workflow.actions.fetch_medias import FetchMediasAction  # type: ignore
+        except Exception:
+            return
+        original = getattr(FetchMediasAction, "execute", None)
+        if original is None or getattr(original, "_mrr_wrapped", False):
+            _FETCH_MEDIAS_WRAPPED = True
+            return
+        if inspect.iscoroutinefunction(original):
+            @functools.wraps(original)
+            async def execute(self, *args, **kwargs):
+                token = _WORKFLOW_FETCH_ACTIVE.set(True)
+                try:
+                    return await original(self, *args, **kwargs)
+                finally:
+                    _WORKFLOW_FETCH_ACTIVE.reset(token)
+        else:
+            @functools.wraps(original)
+            def execute(self, *args, **kwargs):  # type: ignore[misc]
+                token = _WORKFLOW_FETCH_ACTIVE.set(True)
+                try:
+                    return original(self, *args, **kwargs)
+                finally:
+                    _WORKFLOW_FETCH_ACTIVE.reset(token)
+        execute._mrr_wrapped = True  # type: ignore[attr-defined]
+        FetchMediasAction.execute = execute  # type: ignore[assignment]
+        _FETCH_MEDIAS_WRAPPED = True
 
 
 class MultiRatingsRecommend(_PluginBase):
     plugin_name = "全平台低分保护"
     plugin_desc = "统一接管推荐、搜索、识别结果评分，主评分取 豆瓣 / TMDB 的低分，缺失时依次回退 IMDb、Bangumi。"
-    plugin_icon = "mdi-shield-half-full"
-    plugin_version = "3.0.0"
+    plugin_icon = "Moviepilot_A.png"
+    plugin_version = "3.1.0"
     plugin_author = "jun9100"
     author_url = "https://github.com/jun9100"
     plugin_config_prefix = "multiratingsrecommend_"
@@ -65,6 +186,11 @@ class MultiRatingsRecommend(_PluginBase):
         "bangumi_discover",
         "bangumi_recommend",
         "bangumi_person_credits",
+        "anilist_trending",
+        "anilist_popular_this_season",
+        "anilist_discover",
+        "anilist_recommendations",
+        "anilist_person_credits",
     )
     _ASYNC_MEDIA_LIST_METHODS = (
         "async_search_medias",
@@ -91,6 +217,11 @@ class MultiRatingsRecommend(_PluginBase):
         "async_bangumi_discover",
         "async_bangumi_recommend",
         "async_bangumi_person_credits",
+        "async_anilist_trending",
+        "async_anilist_popular_this_season",
+        "async_anilist_discover",
+        "async_anilist_recommendations",
+        "async_anilist_person_credits",
     )
     _RATING_ORDER = {
         "TMDB": 0,
@@ -174,8 +305,8 @@ class MultiRatingsRecommend(_PluginBase):
         self._workflow_auto_exclude = self._WORKFLOW_AUTO_EXCLUDE_DEFAULT
         self._workflow_auto_min_vote_count = 100
         self._workflow_auto_min_days_since_release = 14
-        self._tmdb_api = TmdbApi()
         self._media_chain = MediaChain()
+        self._shared_runner = _SharedAsyncRunner()
         self._tmdb_detail_cache: Dict[Tuple[str, int], Optional[dict]] = {}
         self._tmdb_match_cache: Dict[Tuple[str, str, str], Optional[dict]] = {}
         self._imdb_rating_cache: Dict[str, Optional[float]] = {}
@@ -191,7 +322,7 @@ class MultiRatingsRecommend(_PluginBase):
         self._douban_web_quota_count: int = 0
         self._douban_web_miss_state: Dict[str, int] = {}
         self._list_cache_lock = Lock()
-        self._list_result_cache: Dict[str, Dict[str, Any]] = {}
+        self._list_result_cache: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
         self._list_prewarm_thread: Optional[Thread] = None
         self._list_prewarm_running = False
         self._imdb_blocked_until: float = 0
@@ -203,7 +334,7 @@ class MultiRatingsRecommend(_PluginBase):
         self._imdb_dataset_build_thread: Optional[Thread] = None
         self._imdb_dataset_build_error = ""
         self._external_douban_status = "未启用"
-        self._diagnostic_records: List[Dict[str, Any]] = []
+        self._diagnostic_records: deque = deque(maxlen=self._DIAGNOSTIC_KEEP)
 
     @staticmethod
     def _default_config() -> Dict[str, Any]:
@@ -257,29 +388,29 @@ class MultiRatingsRecommend(_PluginBase):
         self._imdb_source = str(conf.get("imdb_source") or "auto").strip().lower()
         self._imdb_ratings_path = str(conf.get("imdb_ratings_path") or "").strip()
         self._omdb_api_key = (conf.get("omdb_api_key") or "").strip()
-        try:
-            self._max_items = max(1, min(int(conf.get("max_items") or 30), 50))
-        except (TypeError, ValueError):
-            self._max_items = 30
-        try:
-            self._list_enrich_timeout = max(1.0, min(float(conf.get("list_enrich_timeout") or 6), 20.0))
-        except (TypeError, ValueError):
-            self._list_enrich_timeout = 6.0
-        try:
-            self._item_enrich_timeout = max(1.0, min(float(conf.get("item_enrich_timeout") or 8), 30.0))
-        except (TypeError, ValueError):
-            self._item_enrich_timeout = 8.0
+        self._max_items = self._read_clamped(
+            conf, "max_items", default=30, lo=1, hi=50, cast=int
+        )
+        self._list_enrich_timeout = self._read_clamped(
+            conf, "list_enrich_timeout", default=6.0, lo=1.0, hi=20.0, cast=float
+        )
+        self._item_enrich_timeout = self._read_clamped(
+            conf, "item_enrich_timeout", default=8.0, lo=1.0, hi=30.0, cast=float
+        )
         self._enable_list_result_cache = bool(conf.get("enable_list_result_cache", True))
-        try:
-            self._list_cache_ttl_seconds = max(60, min(int(conf.get("list_cache_ttl_seconds") or 900), 24 * 3600))
-        except (TypeError, ValueError):
-            self._list_cache_ttl_seconds = 900
+        self._list_cache_ttl_seconds = self._read_clamped(
+            conf, "list_cache_ttl_seconds", default=900, lo=60, hi=24 * 3600, cast=int
+        )
         self._prewarm_list_cache_on_startup = bool(conf.get("prewarm_list_cache_on_startup", True))
-        try:
-            self._prewarm_list_methods_limit = max(1, min(int(conf.get("prewarm_list_methods_limit") or 12), len(self._PREWARM_LIST_METHODS)))
-        except (TypeError, ValueError):
-            self._prewarm_list_methods_limit = 12
-        self._workflow_auto_filter_enable = bool(conf.get("workflow_auto_filter_enable", True))
+        self._prewarm_list_methods_limit = self._read_clamped(
+            conf,
+            "prewarm_list_methods_limit",
+            default=12,
+            lo=1,
+            hi=len(self._PREWARM_LIST_METHODS),
+            cast=int,
+        )
+        self._workflow_auto_filter_enable = bool(conf.get("workflow_auto_filter_enable", False))
         self._workflow_auto_exclude = str(
             conf.get("workflow_auto_exclude") or self._WORKFLOW_AUTO_EXCLUDE_DEFAULT
         ).strip()
@@ -301,6 +432,19 @@ class MultiRatingsRecommend(_PluginBase):
         self._schedule_imdb_dataset_index_build()
         self._trigger_recommend_cache_clear()
         self._schedule_list_cache_prewarm()
+        _install_fetch_medias_marker()
+
+    @staticmethod
+    def _read_clamped(conf: Dict[str, Any], key: str, *, default, lo, hi, cast):
+        """读取并钳制配置数值，异常或假值时回退到默认值。"""
+        try:
+            value = cast(conf.get(key) or default)
+        except (TypeError, ValueError):
+            return default
+        value = max(lo, value)
+        if hi is not None:
+            value = min(value, hi)
+        return value
 
     def get_state(self) -> bool:
         return self._enabled
@@ -315,6 +459,8 @@ class MultiRatingsRecommend(_PluginBase):
                 "path": "/imdb/status",
                 "endpoint": self.api_imdb_status,
                 "methods": ["GET"],
+                "auth": "apikey",
+                "response_model": Response[Dict[str, Any]],
                 "summary": "获取 IMDb 数据集状态",
                 "description": "返回 IMDb 数据集索引和 OMDb 熔断状态",
             },
@@ -322,6 +468,8 @@ class MultiRatingsRecommend(_PluginBase):
                 "path": "/imdb/rebuild",
                 "endpoint": self.api_imdb_rebuild,
                 "methods": ["POST"],
+                "auth": "apikey",
+                "response_model": Response[Dict[str, Any]],
                 "summary": "重建 IMDb 数据集索引",
                 "description": "后台重建 IMDb title.ratings 数据集索引",
             },
@@ -329,6 +477,8 @@ class MultiRatingsRecommend(_PluginBase):
                 "path": "/imdb/unblock",
                 "endpoint": self.api_imdb_unblock,
                 "methods": ["POST"],
+                "auth": "apikey",
+                "response_model": Response[Dict[str, Any]],
                 "summary": "清除 IMDb 熔断状态",
                 "description": "手动清除 OMDb 限流熔断状态，并清空 IMDb 评分内存缓存",
             },
@@ -339,13 +489,13 @@ class MultiRatingsRecommend(_PluginBase):
             return {}
         modules: Dict[str, Any] = {}
         for method in self._SYNC_MEDIA_ITEM_METHODS:
-            modules[method] = self._make_sync_item_handler(method)
+            modules[method] = functools.partial(self._handle_sync_media_item, method)
         for method in self._ASYNC_MEDIA_ITEM_METHODS:
-            modules[method] = self._make_async_item_handler(method)
+            modules[method] = functools.partial(self._handle_async_media_item, method)
         for method in self._SYNC_MEDIA_LIST_METHODS:
-            modules[method] = self._make_sync_list_handler(method)
+            modules[method] = functools.partial(self._handle_sync_media_list, method)
         for method in self._ASYNC_MEDIA_LIST_METHODS:
-            modules[method] = self._make_async_list_handler(method)
+            modules[method] = functools.partial(self._handle_async_media_list, method)
         return modules
 
     def get_actions(self) -> List[Dict[str, Any]]:
@@ -373,12 +523,18 @@ class MultiRatingsRecommend(_PluginBase):
         - 工作流执行：返回 func（可调用）
         """
         try:
-            for frame in inspect.stack(context=0):
-                filename = (frame.filename or "").replace("\\", "/")
-                if filename.endswith("/app/api/endpoints/workflow.py") and frame.function == "list_plugin_actions":
-                    return True
-        except Exception:
+            frame = sys._getframe(1)
+        except (ValueError, AttributeError):
             return False
+        for _ in range(16):
+            if frame is None:
+                return False
+            code = frame.f_code
+            if code.co_name == "list_plugin_actions":
+                filename = (code.co_filename or "").replace("\\", "/")
+                if filename.endswith("/app/api/endpoints/workflow.py"):
+                    return True
+            frame = frame.f_back
         return False
 
     def get_form(self) -> Tuple[Optional[List[dict]], Dict[str, Any]]:
@@ -775,29 +931,45 @@ class MultiRatingsRecommend(_PluginBase):
         self._append_workflow_preview_history(context=context, medias=kept)
         return True, context
 
-    def api_imdb_status(self) -> Dict[str, Any]:
-        return self._get_imdb_status_payload()
+    def api_imdb_status(self) -> Response[Dict[str, Any]]:
+        return Response(success=True, message="", data=self._get_imdb_status_payload())
 
-    def api_imdb_rebuild(self) -> Dict[str, Any]:
+    def api_imdb_rebuild(self) -> Response[Dict[str, Any]]:
         started = self._schedule_imdb_dataset_index_build(force=True)
-        return {
-            "success": started or self._imdb_dataset_building,
-            "started": started,
-            "status": self._get_imdb_status_payload(),
-        }
+        if started:
+            message = "已启动 IMDb 索引重建"
+        elif self._imdb_dataset_building:
+            message = "IMDb 索引正在构建中"
+        else:
+            message = "未启动 IMDb 索引重建"
+        return Response(
+            success=bool(started or self._imdb_dataset_building),
+            message=message,
+            data={
+                "started": started,
+                "status": self._get_imdb_status_payload(),
+            },
+        )
 
-    def api_imdb_unblock(self) -> Dict[str, Any]:
+    def api_imdb_unblock(self) -> Response[Dict[str, Any]]:
         self._clear_omdb_block_state()
         self._imdb_rating_cache.clear()
-        return {
-            "success": True,
-            "status": self._get_imdb_status_payload(),
-        }
+        return Response(
+            success=True,
+            message="已清除 IMDb 熔断状态",
+            data={
+                "status": self._get_imdb_status_payload(),
+            },
+        )
 
     def stop_service(self):
         self._reset_runtime_cache()
-        self._tmdb_api.close()
-        self._trigger_recommend_cache_clear()
+        self._trigger_recommend_cache_clear(wait=True)
+        self._shared_runner.stop()
+
+    def close(self) -> None:
+        """释放插件缓存与后台 asyncio 事件循环。"""
+        self.stop_service()
 
     def _reset_runtime_cache(self):
         self._tmdb_detail_cache.clear()
@@ -846,33 +1018,44 @@ class MultiRatingsRecommend(_PluginBase):
         return handler
 
     @staticmethod
-    def _normalize_cache_scalar(value: Any) -> Any:
-        if isinstance(value, (str, int, float, bool)) or value is None:
+    def _freeze(value: Any) -> Any:
+        """将任意参数转换为可哈希、顺序稳定的元组键，避免热路径 JSON 序列化。"""
+        if value is None or isinstance(value, (str, int, float, bool)):
             return value
         if isinstance(value, MediaType):
             return value.value
-        if isinstance(value, (list, tuple)):
-            return tuple(MultiRatingsRecommend._normalize_cache_scalar(item) for item in value)
+        if isinstance(value, MediaSource):
+            return value.value
         if isinstance(value, dict):
-            return {
-                str(key): MultiRatingsRecommend._normalize_cache_scalar(item)
-                for key, item in sorted(value.items(), key=lambda pair: str(pair[0]))
-            }
+            return tuple(
+                (str(k), MultiRatingsRecommend._freeze(v))
+                for k, v in sorted(value.items(), key=lambda pair: str(pair[0]))
+            )
+        if isinstance(value, (list, tuple)):
+            return tuple(MultiRatingsRecommend._freeze(item) for item in value)
         return str(value)
 
-    def _build_list_cache_key(self, method: str, args: Sequence[Any], kwargs: Dict[str, Any]) -> str:
-        normalized_kwargs = dict(kwargs or {})
-        if "page" not in normalized_kwargs:
-            normalized_kwargs["page"] = 1
-        payload = {
-            "method": method,
-            "args": [self._normalize_cache_scalar(item) for item in (args or [])],
-            "kwargs": {
-                str(key): self._normalize_cache_scalar(value)
-                for key, value in sorted(normalized_kwargs.items(), key=lambda pair: str(pair[0]))
-            },
-        }
-        return json.dumps(payload, ensure_ascii=False, sort_keys=True)
+    def _build_list_cache_key(
+        self, method: str, args: Sequence[Any], kwargs: Dict[str, Any]
+    ) -> Tuple[Any, ...]:
+        page = kwargs.get("page", 1) if kwargs else 1
+        rest = (
+            tuple(
+                (str(k), self._freeze(v))
+                for k, v in sorted(
+                    ((k, v) for k, v in (kwargs or {}).items() if k != "page"),
+                    key=lambda pair: str(pair[0]),
+                )
+            )
+            if kwargs
+            else ()
+        )
+        return (
+            method,
+            tuple(self._freeze(item) for item in (args or ())),
+            ("page", self._freeze(page)),
+            rest,
+        )
 
     @staticmethod
     def _serialize_media_items(items: Sequence[MediaInfo]) -> List[dict]:
@@ -897,7 +1080,7 @@ class MultiRatingsRecommend(_PluginBase):
         with self._list_cache_lock:
             self._list_result_cache.clear()
 
-    def _get_list_result_cache(self, cache_key: str) -> Optional[Tuple[MediaInfo, ...]]:
+    def _get_list_result_cache(self, cache_key: Tuple[Any, ...]) -> Optional[Tuple[MediaInfo, ...]]:
         if not self._enable_list_result_cache:
             return None
         now = time.time()
@@ -912,7 +1095,7 @@ class MultiRatingsRecommend(_PluginBase):
             payload = entry.get("items") or []
         return self._deserialize_media_items(payload)
 
-    def _set_list_result_cache(self, cache_key: str, items: Sequence[MediaInfo]):
+    def _set_list_result_cache(self, cache_key: Tuple[Any, ...], items: Sequence[MediaInfo]):
         if not self._enable_list_result_cache:
             return
         payload = self._serialize_media_items(items)
@@ -943,7 +1126,7 @@ class MultiRatingsRecommend(_PluginBase):
         try:
             asyncio.run(self._prewarm_list_cache())
         except Exception as err:
-            logger.warn(f"推荐分类缓存预热失败：{err}")
+            logger.warning(f"推荐分类缓存预热失败：{err}")
         finally:
             self._list_prewarm_running = False
 
@@ -956,68 +1139,118 @@ class MultiRatingsRecommend(_PluginBase):
                 cache_key = self._build_list_cache_key(method, (), {})
                 self._set_list_result_cache(cache_key, result)
             except Exception as err:
-                logger.warn(f"预热分类 {method} 失败：{err}")
+                logger.warning(f"预热分类 {method} 失败：{err}")
+
+    @classmethod
+    def _is_music_media(cls, media: Any) -> bool:
+        """判断媒体对象是否属于音乐实体，音乐对象不参与影视评分接管。"""
+        if media is None:
+            return False
+        if isinstance(media, MusicInfo):
+            return True
+        return getattr(media, "type", None) == MediaType.MUSIC
+
+    @classmethod
+    def _is_music_request(cls, kwargs: Dict[str, Any]) -> bool:
+        """判断识别/搜索请求是否显式面向音乐类型或音乐元数据来源。"""
+        if not kwargs:
+            return False
+        if kwargs.get("mtype") == MediaType.MUSIC:
+            return True
+        music_sources = {
+            MediaSource.MusicBrainz,
+            MediaSource.TheAudioDB,
+            MediaSource.DoubanMusic,
+        }
+        source = cls._normalize_media_source(kwargs.get("media_source"))
+        return source in music_sources
+
+    @staticmethod
+    def _filter_callable_kwargs(func: Any, kwargs: Dict[str, Any]) -> Dict[str, Any]:
+        """按目标模块函数签名过滤额外关键字参数，兼容 V3 传入 raise_exception 等参数。"""
+        if not kwargs:
+            return {}
+        try:
+            sig = inspect.signature(func)
+        except (TypeError, ValueError):
+            return kwargs
+        params = sig.parameters
+        if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            return kwargs
+        return {k: v for k, v in kwargs.items() if k in params}
 
     def _handle_sync_media_item(self, method: str, *args, **kwargs):
         media = self._call_system_method(method, *args, **kwargs)
+        if self._is_music_request(kwargs) or self._is_music_media(media):
+            return media
         if self._is_missing_media(media):
             media = self._run_async(self._fallback_media_item(media, **kwargs))
-        if self._is_missing_media(media):
+        if self._is_missing_media(media) or self._is_music_media(media):
             return media
-        original = self._clone_media(media)
+        candidate = self._clone_media(media)
         try:
             return self._run_async(
                 asyncio.wait_for(
-                    self._enrich_media(self._clone_media(media), enrich_context="item"),
+                    self._enrich_media(candidate, enrich_context="item"),
                     timeout=self._item_enrich_timeout,
                 )
             )
         except asyncio.TimeoutError:
-            logger.warn(f"详情补分超时，降级原始详情：{original.title or original.tmdb_id or method}")
+            logger.warning(f"详情补分超时，降级原始详情：{media.title or media.tmdb_id or method}")
         except Exception as err:
-            logger.warn(f"详情补分失败，降级原始详情：{original.title or original.tmdb_id or method} - {err}")
+            logger.warning(f"详情补分失败，降级原始详情：{media.title or media.tmdb_id or method} - {err}")
+        original = self._clone_media(media)
         original.overview = self._strip_rating_overview(original.overview)
         original.tagline = self._fallback_rating_tagline(original)
         return original
 
     async def _handle_async_media_item(self, method: str, *args, **kwargs):
         media = await self._async_call_system_method(method, *args, **kwargs)
+        if self._is_music_request(kwargs) or self._is_music_media(media):
+            return media
         if self._is_missing_media(media):
             media = await self._fallback_media_item(media, **kwargs)
-        if self._is_missing_media(media):
+        if self._is_missing_media(media) or self._is_music_media(media):
             return media
-        original = self._clone_media(media)
+        candidate = self._clone_media(media)
         try:
             return await asyncio.wait_for(
-                self._enrich_media(self._clone_media(media), enrich_context="item"),
+                self._enrich_media(candidate, enrich_context="item"),
                 timeout=self._item_enrich_timeout,
             )
         except asyncio.TimeoutError:
-            logger.warn(f"详情补分超时，降级原始详情：{original.title or original.tmdb_id or method}")
+            logger.warning(f"详情补分超时，降级原始详情：{media.title or media.tmdb_id or method}")
         except Exception as err:
-            logger.warn(f"详情补分失败，降级原始详情：{original.title or original.tmdb_id or method} - {err}")
+            logger.warning(f"详情补分失败，降级原始详情：{media.title or media.tmdb_id or method} - {err}")
+        original = self._clone_media(media)
         original.overview = self._strip_rating_overview(original.overview)
         original.tagline = self._fallback_rating_tagline(original)
         return original
 
     def _handle_sync_media_list(self, method: str, *args, **kwargs):
+        if self._is_music_request(kwargs):
+            return self._call_system_method(method, *args, **kwargs)
         cache_key = self._build_list_cache_key(method, args, kwargs)
         cached_result = self._get_list_result_cache(cache_key)
         if cached_result is not None:
             return self._apply_workflow_auto_filter(cached_result, method=method, from_cache=True)
         medias = self._call_system_method(method, *args, **kwargs)
         result = self._run_async(self._build_result(medias))
-        self._set_list_result_cache(cache_key, result)
+        if result and all(isinstance(item, MediaInfo) and not self._is_music_media(item) for item in result):
+            self._set_list_result_cache(cache_key, result)
         return self._apply_workflow_auto_filter(result, method=method, from_cache=False)
 
     async def _handle_async_media_list(self, method: str, *args, **kwargs):
+        if self._is_music_request(kwargs):
+            return await self._async_call_system_method(method, *args, **kwargs)
         cache_key = self._build_list_cache_key(method, args, kwargs)
         cached_result = self._get_list_result_cache(cache_key)
         if cached_result is not None:
             return self._apply_workflow_auto_filter(cached_result, method=method, from_cache=True)
         medias = await self._async_call_system_method(method, *args, **kwargs)
         result = await self._build_result(medias)
-        self._set_list_result_cache(cache_key, result)
+        if result and all(isinstance(item, MediaInfo) and not self._is_music_media(item) for item in result):
+            self._set_list_result_cache(cache_key, result)
         return self._apply_workflow_auto_filter(result, method=method, from_cache=False)
 
     def _call_system_method(self, method: str, *args, **kwargs):
@@ -1027,10 +1260,11 @@ class MultiRatingsRecommend(_PluginBase):
             func = getattr(module, method, None)
             if not func:
                 continue
+            call_kwargs = self._filter_callable_kwargs(func, kwargs)
             if self._is_empty(result):
-                result = func(*args, **kwargs)
+                result = func(*args, **call_kwargs)
             elif isinstance(result, list):
-                temp = func(*args, **kwargs)
+                temp = func(*args, **call_kwargs)
                 if isinstance(temp, list):
                     result.extend(temp)
             else:
@@ -1044,16 +1278,17 @@ class MultiRatingsRecommend(_PluginBase):
             func = getattr(module, method, None)
             if not func:
                 continue
+            call_kwargs = self._filter_callable_kwargs(func, kwargs)
             if self._is_empty(result):
                 if inspect.iscoroutinefunction(func):
-                    result = await func(*args, **kwargs)
+                    result = await func(*args, **call_kwargs)
                 else:
-                    result = await run_in_threadpool(func, *args, **kwargs)
+                    result = await run_in_threadpool(func, *args, **call_kwargs)
             elif isinstance(result, list):
                 if inspect.iscoroutinefunction(func):
-                    temp = await func(*args, **kwargs)
+                    temp = await func(*args, **call_kwargs)
                 else:
-                    temp = await run_in_threadpool(func, *args, **kwargs)
+                    temp = await run_in_threadpool(func, *args, **call_kwargs)
                 if isinstance(temp, list):
                     result.extend(temp)
             else:
@@ -1069,42 +1304,51 @@ class MultiRatingsRecommend(_PluginBase):
             func = getattr(module, method, None)
             if not func:
                 continue
+            call_kwargs = self._filter_callable_kwargs(func, kwargs)
             if self._is_empty(result):
                 if inspect.iscoroutinefunction(func):
-                    result = await func(*args, **kwargs)
+                    result = await func(*args, **call_kwargs)
                 else:
-                    result = await run_in_threadpool(func, *args, **kwargs)
+                    result = await run_in_threadpool(func, *args, **call_kwargs)
             elif isinstance(result, list):
                 if inspect.iscoroutinefunction(func):
-                    temp = await func(*args, **kwargs)
+                    temp = await func(*args, **call_kwargs)
                 else:
-                    temp = await run_in_threadpool(func, *args, **kwargs)
+                    temp = await run_in_threadpool(func, *args, **call_kwargs)
                 if isinstance(temp, list):
                     result.extend(temp)
             else:
                 break
         return result
 
-    async def _build_result(self, medias: Optional[Sequence[MediaInfo]]) -> Tuple[MediaInfo, ...]:
-        items = [self._clone_media(media) for media in (medias or [])]
-        if not items:
+    async def _build_result(self, medias: Optional[Sequence[Any]]) -> Tuple[Any, ...]:
+        raw_items = list(medias or [])
+        if not raw_items:
             return ()
+        items = [
+            self._clone_media(media)
+            if isinstance(media, MediaInfo) and not self._is_music_media(media)
+            else media
+            for media in raw_items
+        ]
         target_count = min(self._max_items, len(items))
         if target_count:
             semaphore = asyncio.Semaphore(min(self._LIST_ENRICH_CONCURRENCY, target_count))
 
-            async def _enrich_with_limit(index: int) -> MediaInfo:
+            async def _enrich_with_limit(index: int) -> Any:
                 async with semaphore:
                     original = items[index]
+                    if not isinstance(original, MediaInfo) or self._is_music_media(original):
+                        return original
                     try:
                         return await asyncio.wait_for(
                             self._enrich_media(original, enrich_context="list"),
                             timeout=self._list_enrich_timeout,
                         )
                     except asyncio.TimeoutError:
-                        logger.warn(f"列表补分超时，降级原始评分：{original.title or original.tmdb_id or index}")
+                        logger.warning(f"列表补分超时，降级原始评分：{original.title or original.tmdb_id or index}")
                     except Exception as err:
-                        logger.warn(f"列表补分失败，降级原始评分：{original.title or original.tmdb_id or index} - {err}")
+                        logger.warning(f"列表补分失败，降级原始评分：{original.title or original.tmdb_id or index} - {err}")
                     original.overview = self._strip_rating_overview(original.overview)
                     original.tagline = self._fallback_rating_tagline(original)
                     return original
@@ -1112,7 +1356,9 @@ class MultiRatingsRecommend(_PluginBase):
             enriched_items = await asyncio.gather(*(_enrich_with_limit(index) for index in range(target_count)))
             items[:target_count] = enriched_items
         for index in range(target_count, len(items)):
-            items[index].overview = self._strip_rating_overview(items[index].overview)
+            item = items[index]
+            if isinstance(item, MediaInfo) and not self._is_music_media(item):
+                item.overview = self._strip_rating_overview(item.overview)
         return tuple(items)
 
     async def _enrich_media(self, media: MediaInfo, enrich_context: str = "item") -> MediaInfo:
@@ -1120,13 +1366,17 @@ class MultiRatingsRecommend(_PluginBase):
         media.tagline = ""
 
         ratings: Dict[str, float] = {}
-        diagnostic_notes: List[str] = []
+        diag_on = self._enable_diagnostics
+        diagnostic_notes: List[str] = [] if diag_on else []
         source_label = self._source_label(media)
         media_source, media_identity = self._media_identity(media)
+        if not media.imdb_id and media_source == MediaSource.IMDb and media_identity:
+            media.imdb_id = media_identity
         current_rating = self._normalize_rating(media.vote_average)
         if source_label and current_rating is not None:
             ratings[source_label] = current_rating
-            diagnostic_notes.append(f"初始评分：{source_label} {current_rating:.1f}")
+            if diag_on:
+                diagnostic_notes.append(f"初始评分：{source_label} {current_rating:.1f}")
             if source_label == "豆瓣":
                 douban_id = media.douban_id or (
                     media_identity if media_source == MediaSource.Douban else None
@@ -1139,11 +1389,12 @@ class MultiRatingsRecommend(_PluginBase):
             tmdb_rating = self._normalize_rating(tmdb_detail.get("vote_average"))
             if tmdb_rating is not None:
                 ratings["TMDB"] = tmdb_rating
-                diagnostic_notes.append(f"TMDB：{tmdb_rating:.1f}")
+                if diag_on:
+                    diagnostic_notes.append(f"TMDB：{tmdb_rating:.1f}")
             imdb_id = self._extract_imdb_id(tmdb_detail)
             if imdb_id:
                 media.imdb_id = imdb_id
-        else:
+        elif diag_on:
             diagnostic_notes.append("TMDB：未补到详情")
 
         douban_info = None
@@ -1159,7 +1410,8 @@ class MultiRatingsRecommend(_PluginBase):
                     timeout=douban_timeout,
                 )
             except asyncio.TimeoutError:
-                diagnostic_notes.append(f"豆瓣：解析超时（>{douban_timeout:.1f}s），跳过")
+                if diag_on:
+                    diagnostic_notes.append(f"豆瓣：解析超时（>{douban_timeout:.1f}s），跳过")
                 douban_info = None
             if douban_info:
                 douban_id = douban_info.get("id")
@@ -1168,32 +1420,36 @@ class MultiRatingsRecommend(_PluginBase):
                 imdb_id_from_douban = self._extract_douban_imdb_id(douban_info)
                 if imdb_id_from_douban and not media.imdb_id:
                     media.imdb_id = imdb_id_from_douban
-                    diagnostic_notes.append(f"IMDb ID：来自豆瓣 {imdb_id_from_douban}")
+                    if diag_on:
+                        diagnostic_notes.append(f"IMDb ID：来自豆瓣 {imdb_id_from_douban}")
                 douban_rating = self._extract_douban_rating(douban_info)
                 if douban_rating is not None:
                     ratings["豆瓣"] = douban_rating
-                    diagnostic_notes.append(
-                        f"豆瓣：{douban_rating:.1f}（{douban_info.get('__mr_source') or '内置'}）"
-                    )
-                else:
+                    if diag_on:
+                        diagnostic_notes.append(
+                            f"豆瓣：{douban_rating:.1f}（{douban_info.get('__mr_source') or '内置'}）"
+                        )
+                elif diag_on:
                     diagnostic_notes.append(
                         f"豆瓣：已命中 {douban_info.get('__mr_source') or '内置'}，但无评分"
                     )
-            else:
+            elif diag_on:
                 diagnostic_notes.append("豆瓣：未匹配到")
 
         if self._enable_imdb and media.imdb_id:
             imdb_rating = await self._get_imdb_rating(media.imdb_id)
             if imdb_rating is not None:
                 ratings["IMDb"] = imdb_rating
-                diagnostic_notes.append(f"IMDb：{imdb_rating:.1f}")
-            elif self._imdb_blocked_until > time.time():
-                diagnostic_notes.append("IMDb：OMDb 限额熔断中")
-            elif self._imdb_source in {"auto", "dataset"} and self._imdb_dataset_status in {"未配置数据集路径", "数据集路径不存在"}:
-                diagnostic_notes.append(f"IMDb：数据集不可用（{self._imdb_dataset_status}）")
-            else:
-                diagnostic_notes.append("IMDb：未命中")
-        elif self._enable_imdb:
+                if diag_on:
+                    diagnostic_notes.append(f"IMDb：{imdb_rating:.1f}")
+            elif diag_on:
+                if self._imdb_blocked_until > time.time():
+                    diagnostic_notes.append("IMDb：OMDb 限额熔断中")
+                elif self._imdb_source in {"auto", "dataset"} and self._imdb_dataset_status in {"未配置数据集路径", "数据集路径不存在"}:
+                    diagnostic_notes.append(f"IMDb：数据集不可用（{self._imdb_dataset_status}）")
+                else:
+                    diagnostic_notes.append("IMDb：未命中")
+        elif self._enable_imdb and diag_on:
             diagnostic_notes.append("IMDb：无 imdb_id")
 
         bangumi_rating = self._extract_bangumi_media_rating(
@@ -1202,10 +1458,12 @@ class MultiRatingsRecommend(_PluginBase):
         )
         if bangumi_rating is not None and ratings.get("Bangumi") is None:
             ratings["Bangumi"] = bangumi_rating
-            diagnostic_notes.append(f"Bangumi：{bangumi_rating:.1f}")
+            if diag_on:
+                diagnostic_notes.append(f"Bangumi：{bangumi_rating:.1f}")
 
         if not ratings:
-            self._record_diagnostic(media, ratings, None, diagnostic_notes)
+            if diag_on:
+                self._record_diagnostic(media, ratings, None, diagnostic_notes)
             return media
 
         primary_rating = self._select_primary_rating(ratings)
@@ -1213,9 +1471,10 @@ class MultiRatingsRecommend(_PluginBase):
         if primary_rating is not None:
             media.vote_average = primary_rating
         media.tagline = self._merge_rating_tagline(display_ratings)
-        if primary_rating is not None:
-            diagnostic_notes.append(f"主评分：{primary_rating:.1f}")
-        self._record_diagnostic(media, ratings, primary_rating, diagnostic_notes)
+        if diag_on:
+            if primary_rating is not None:
+                diagnostic_notes.append(f"主评分：{primary_rating:.1f}")
+            self._record_diagnostic(media, ratings, primary_rating, diagnostic_notes)
         return media
 
     async def _resolve_tmdb_detail(self, media: MediaInfo) -> Optional[dict]:
@@ -1242,6 +1501,10 @@ class MultiRatingsRecommend(_PluginBase):
             matched_tmdb = await self._get_tmdbinfo_by_bangumiid(
                 int(bangumi_id), media_type, season=media.season
             )
+        elif media_source == MediaSource.AniList and media_id:
+            matched_tmdb = await self._get_tmdbinfo_by_anilistid(
+                str(media_id), media_type, season=media.season
+            )
         if not matched_tmdb:
             matched_tmdb = await self._match_tmdbinfo_by_title(media)
 
@@ -1257,13 +1520,23 @@ class MultiRatingsRecommend(_PluginBase):
     async def _fallback_media_item(self, media: Optional[MediaInfo], **kwargs) -> Optional[MediaInfo]:
         current = self._clone_media(media) if isinstance(media, MediaInfo) else MediaInfo()
         media_type = self._get_media_type(kwargs.get("mtype") or current.type)
+        kw_source, kw_id = self._resolve_identity_pair(
+            media_source=kwargs.get("media_source"),
+            media_id=kwargs.get("media_id"),
+        )
         media_source, media_id = self._media_identity(current)
+        if not media_source and kw_source and kw_id:
+            media_source, media_id = kw_source, kw_id
         douban_id = kwargs.get("doubanid") or getattr(current, "douban_id", None)
         if not douban_id and media_source == MediaSource.Douban:
             douban_id = media_id
+        if not douban_id and kw_source == MediaSource.Douban:
+            douban_id = kw_id
         bangumi_id = kwargs.get("bangumiid") or getattr(current, "bangumi_id", None)
         if not bangumi_id and media_source == MediaSource.Bangumi:
             bangumi_id = media_id
+        if not bangumi_id and kw_source == MediaSource.Bangumi:
+            bangumi_id = kw_id
 
         if douban_id:
             douban_info = await self._get_douban_info_by_id(str(douban_id), media_type, current)
@@ -1363,7 +1636,7 @@ class MultiRatingsRecommend(_PluginBase):
         cache_key = (media_type.value, int(tmdb_id))
         if cache_key in self._tmdb_detail_cache:
             return self._tmdb_detail_cache[cache_key]
-        detail = await self._tmdb_api.async_get_info(mtype=media_type, tmdbid=int(tmdb_id))
+        detail = await self._media_chain.async_tmdb_info(tmdbid=int(tmdb_id), mtype=media_type)
         self._tmdb_detail_cache[cache_key] = detail
         return detail
 
@@ -1403,6 +1676,25 @@ class MultiRatingsRecommend(_PluginBase):
             target_source=MediaSource.TMDB,
             media_source=MediaSource.Bangumi,
             media_id=str(bangumi_id),
+            mtype=media_type,
+            season=season,
+        )
+        self._tmdb_match_cache[cache_key] = info
+        return info
+
+    async def _get_tmdbinfo_by_anilistid(
+        self,
+        anilist_id: str,
+        media_type: Optional[MediaType] = None,
+        season: Optional[int] = None,
+    ) -> Optional[dict]:
+        cache_key = ("anilist", str(anilist_id), f"{media_type.value if media_type else ''}:{season or ''}")
+        if cache_key in self._tmdb_match_cache:
+            return self._tmdb_match_cache[cache_key]
+        info = await self._media_chain.async_convert_media_identity(
+            target_source=MediaSource.TMDB,
+            media_source=MediaSource.AniList,
+            media_id=str(anilist_id),
             mtype=media_type,
             season=season,
         )
@@ -1549,7 +1841,8 @@ class MultiRatingsRecommend(_PluginBase):
             if not info or self._extract_douban_rating(info) is None:
                 recognized = await self._async_call_system_method_excluding_self(
                     "async_recognize_media",
-                    doubanid=str(douban_id),
+                    media_source=MediaSource.Douban,
+                    media_id=str(douban_id),
                     mtype=media_type,
                     cache=False,
                 )
@@ -1644,7 +1937,7 @@ class MultiRatingsRecommend(_PluginBase):
             if self._is_douban_block_message(str(err)):
                 self._trip_douban_block(f"豆瓣网页:{douban_id}：{err}")
             else:
-                logger.warn(f"豆瓣网页评分获取失败：{douban_id} - {err}")
+                logger.warning(f"豆瓣网页评分获取失败：{douban_id} - {err}")
                 self._mark_douban_web_miss(douban_id)
             self._douban_web_rating_cache[douban_id] = cached_rating
             return cached_rating
@@ -1796,7 +2089,7 @@ class MultiRatingsRecommend(_PluginBase):
             )
         except Exception as err:
             self._external_douban_status = f"模板错误：{err}"
-            logger.warn(f"外部豆瓣 URL 模板错误：{err}")
+            logger.warning(f"外部豆瓣 URL 模板错误：{err}")
             self._douban_info_cache[cache_key] = None
             return None
         try:
@@ -1811,7 +2104,7 @@ class MultiRatingsRecommend(_PluginBase):
             self._external_douban_status = "已配置但未返回有效详情"
         except Exception as err:
             self._external_douban_status = f"最近错误：{err}"
-            logger.warn(f"外部豆瓣详情请求失败：{douban_id} - {err}")
+            logger.warning(f"外部豆瓣详情请求失败：{douban_id} - {err}")
         self._douban_info_cache[cache_key] = None
         return None
 
@@ -1917,7 +2210,7 @@ class MultiRatingsRecommend(_PluginBase):
             error_message = str(data.get("Error"))
             if "limit" in error_message.lower():
                 self._set_omdb_block_state(time.time() + 12 * 3600, error_message)
-                logger.warn(f"IMDb 评分接口已触发限额熔断：{error_message}")
+                logger.warning(f"IMDb 评分接口已触发限额熔断：{error_message}")
         # Do not cache OMDb misses/limit errors as None.
         # This avoids stale miss cache keeping IMDb score empty after quota recovers.
         return rating
@@ -2112,7 +2405,7 @@ class MultiRatingsRecommend(_PluginBase):
     def _trip_douban_block(self, reason: str):
         blocked_until = time.time() + self._DOUBAN_BLOCK_HOURS * 3600
         self._set_douban_block_state(blocked_until, reason)
-        logger.warn(f"检测到豆瓣风控，熔断 {self._DOUBAN_BLOCK_HOURS} 小时：{reason}")
+        logger.warning(f"检测到豆瓣风控，熔断 {self._DOUBAN_BLOCK_HOURS} 小时：{reason}")
 
     async def _wait_douban_slot(self):
         interval = max(float(self._DOUBAN_MIN_INTERVAL_SECONDS), 0)
@@ -2137,7 +2430,7 @@ class MultiRatingsRecommend(_PluginBase):
             if self._is_douban_block_message(str(err)):
                 self._trip_douban_block(f"{context}：{err}")
             else:
-                logger.warn(f"{context} 失败：{err}")
+                logger.warning(f"{context} 失败：{err}")
             return None
         if self._payload_contains_douban_block(payload):
             self._trip_douban_block(f"{context}：返回风控页面")
@@ -2579,15 +2872,14 @@ class MultiRatingsRecommend(_PluginBase):
             "primary": f"{primary_rating:.1f}" if primary_rating is not None else "-",
             "notes": "；".join(note for note in notes if note),
         }
-        self._diagnostic_records.insert(0, record)
-        del self._diagnostic_records[self._DIAGNOSTIC_KEEP:]
+        self._diagnostic_records.appendleft(record)
 
     def _diagnostic_summary_text(self) -> str:
         if not self._diagnostic_records:
             return "诊断记录：暂无数据。"
         lines = [
             f"{item['time']} {item['title']} | 主评分 {item['primary']} | {item['ratings']} | {item['notes']}"
-            for item in self._diagnostic_records[:8]
+            for item in islice(self._diagnostic_records, 8)
         ]
         return "最近诊断： " + " || ".join(lines)
 
@@ -2656,7 +2948,7 @@ class MultiRatingsRecommend(_PluginBase):
         try:
             return re.compile(raw, re.I)
         except re.error:
-            logger.warn(f"媒体关键词过滤 {label} 非法正则，已降级字面匹配：{raw}")
+            logger.warning(f"媒体关键词过滤 {label} 非法正则，已降级字面匹配：{raw}")
             return re.compile(re.escape(raw), re.I)
 
     @classmethod
@@ -2696,13 +2988,23 @@ class MultiRatingsRecommend(_PluginBase):
 
     @staticmethod
     def _is_workflow_fetch_call() -> bool:
-        try:
-            for frame in inspect.stack(context=0):
-                filename = (frame.filename or "").replace("\\", "/")
-                if filename.endswith("/app/workflow/actions/fetch_medias.py") and frame.function == "execute":
-                    return True
-        except Exception:
+        if _WORKFLOW_FETCH_ACTIVE.get():
+            return True
+        if _FETCH_MEDIAS_WRAPPED:
             return False
+        try:
+            frame = sys._getframe(1)
+        except (ValueError, AttributeError):
+            return False
+        for _ in range(12):
+            if frame is None:
+                return False
+            code = frame.f_code
+            if code.co_name == "execute":
+                filename = (code.co_filename or "").replace("\\", "/")
+                if filename.endswith("/app/workflow/actions/fetch_medias.py"):
+                    return True
+            frame = frame.f_back
         return False
 
     def _apply_workflow_auto_filter(self, medias: Any, method: str, from_cache: bool) -> Any:
@@ -2836,6 +3138,14 @@ class MultiRatingsRecommend(_PluginBase):
     def _normalize_media_source(value: Any) -> Optional[MediaSource]:
         if isinstance(value, MediaSource):
             return value
+        if value is None:
+            return None
+        try:
+            resolved = normalize_media_source(value)
+            if isinstance(resolved, MediaSource):
+                return resolved
+        except Exception:
+            pass
         normalized = str(value or "").strip().casefold()
         if not normalized:
             return None
@@ -2844,6 +3154,8 @@ class MultiRatingsRecommend(_PluginBase):
             "themoviedb": MediaSource.TMDB,
             "douban": MediaSource.Douban,
             "bangumi": MediaSource.Bangumi,
+            "anilist": MediaSource.AniList,
+            "imdb": MediaSource.IMDb,
         }
         if normalized in aliases:
             return aliases[normalized]
@@ -2853,10 +3165,35 @@ class MultiRatingsRecommend(_PluginBase):
             return None
 
     @classmethod
+    def _resolve_identity_pair(
+        cls,
+        media: Any = None,
+        media_source: Any = None,
+        media_id: Any = None,
+    ) -> Tuple[Optional[MediaSource], Optional[str]]:
+        try:
+            resolved_source, resolved_id = resolve_media_identity(
+                media=media,
+                media_source=media_source,
+                media_id=media_id,
+            )
+            if resolved_source and resolved_id and str(resolved_id).strip() != "0":
+                return cls._normalize_media_source(resolved_source), str(resolved_id).strip()
+        except Exception:
+            pass
+        source = cls._normalize_media_source(
+            media_source if media_source is not None else getattr(media, "media_source", None)
+        )
+        raw_id = media_id if media_id is not None else getattr(media, "media_id", "")
+        text_id = str(raw_id or "").strip()
+        if source and text_id and text_id != "0":
+            return source, text_id
+        return None, None
+
+    @classmethod
     def _media_identity(cls, media: Any) -> Tuple[Optional[MediaSource], Optional[str]]:
-        source = cls._normalize_media_source(getattr(media, "media_source", None))
-        media_id = str(getattr(media, "media_id", "") or "").strip()
-        if source and media_id and media_id != "0":
+        source, media_id = cls._resolve_identity_pair(media=media)
+        if source and media_id:
             return source, media_id
         for candidate_source, attribute in (
             (MediaSource.TMDB, "tmdb_id"),
@@ -3022,72 +3359,38 @@ class MultiRatingsRecommend(_PluginBase):
             return ""
         return cls._RATING_TAGLINE_PATTERN.sub("", text).strip(" ·")
 
-    @staticmethod
-    def _run_async(awaitable):
-        try:
-            asyncio.get_running_loop()
-        except RuntimeError:
-            return asyncio.run(awaitable)
-        result: List[Any] = []
-        errors: List[BaseException] = []
+    def _run_async(self, awaitable: Awaitable[Any]) -> Any:
+        """通过实例级共享后台 loop 执行协程。"""
+        return self._shared_runner.run(awaitable)
 
-        def _runner():
-            try:
-                result.append(asyncio.run(awaitable))
-            except BaseException as err:  # noqa: BLE001
-                errors.append(err)
-
-        import threading
-
-        thread = threading.Thread(target=_runner, daemon=True)
-        thread.start()
-        thread.join()
-        if errors:
-            raise errors[0]
-        return result[0] if result else None
-
-    def _trigger_recommend_cache_clear(self):
+    def _trigger_recommend_cache_clear(self, *, wait: bool = False):
         self._clear_list_result_cache()
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
-            asyncio.run(self._clear_recommend_cache())
+            loop = None
+        if loop is not None:
+            loop.create_task(self._clear_recommend_cache())
             return
-        loop.create_task(self._clear_recommend_cache())
+        if wait:
+            runner_loop = self._shared_runner._loop
+            if runner_loop is not None and not runner_loop.is_closed() and runner_loop.is_running():
+                try:
+                    self._shared_runner.submit(self._clear_recommend_cache()).result(timeout=2.0)
+                except Exception as err:
+                    logger.warning(f"停止服务时等待清理推荐缓存失败：{err}")
+            else:
+                try:
+                    asyncio.run(self._clear_recommend_cache())
+                except Exception as err:
+                    logger.warning(f"清理推荐缓存失败：{err}")
+            return
+        self._shared_runner.submit(self._clear_recommend_cache())
 
     async def _clear_recommend_cache(self):
-        method_names = (
-            "tmdb_movies",
-            "tmdb_tvs",
-            "tmdb_trending",
-            "douban_movie_showing",
-            "douban_movies",
-            "douban_tvs",
-            "douban_movie_top250",
-            "douban_tv_weekly_chinese",
-            "douban_tv_weekly_global",
-            "douban_tv_animation",
-            "douban_movie_hot",
-            "douban_tv_hot",
-            "bangumi_calendar",
-            "async_tmdb_movies",
-            "async_tmdb_tvs",
-            "async_tmdb_trending",
-            "async_douban_movie_showing",
-            "async_douban_movies",
-            "async_douban_tvs",
-            "async_douban_movie_top250",
-            "async_douban_tv_weekly_chinese",
-            "async_douban_tv_weekly_global",
-            "async_douban_tv_animation",
-            "async_douban_movie_hot",
-            "async_douban_tv_hot",
-            "async_bangumi_calendar",
-        )
         try:
-            for method_name in method_names:
-                method = getattr(RecommendChain, method_name, None)
-                clear_fn = getattr(method, "cache_clear", None)
+            for _name, member in inspect.getmembers(RecommendChain):
+                clear_fn = getattr(member, "cache_clear", None)
                 if not clear_fn:
                     continue
                 if inspect.iscoroutinefunction(clear_fn):
@@ -3095,4 +3398,4 @@ class MultiRatingsRecommend(_PluginBase):
                 else:
                     clear_fn()
         except Exception as err:
-            logger.warn(f"清理推荐缓存失败：{err}")
+            logger.warning(f"清理推荐缓存失败：{err}")

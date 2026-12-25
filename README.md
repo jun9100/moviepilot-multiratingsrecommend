@@ -6,12 +6,18 @@
 - 订阅前先做关键词拦截 + 评分稳定性拦截
 - 减少豆瓣风控风险（缓存优先、网页兜底可控）
 
-> V2 版本：`v0.6.25`；V3 版本：`v3.0.0`
+> V2 版本：`v0.6.25`；V3 版本：`v3.1.0`（最低要求 MoviePilot `>=3.0.0`）
 
 ## MoviePilot V3
 
-V3 使用独立的 `plugins.v3/` 和 `package.v3.json` 实现，适配 V3 的
-`media_source/media_id` 主身份以及 `MediaChain.async_convert_media_identity` 来源转换接口。
+V3 使用独立的 `plugins.v3/` 和 `package.v3.json` 实现（当前 `v3.1.0`）：
+
+- 适配 V3 的 `media_source/media_id` 统一主身份（含识别兜底、`async_recognize_media` 回查与 AniList/IMDb 来源支持）
+- 通过 `MediaChain.async_tmdb_info` 与 `MediaChain.async_convert_media_identity` 调用宿主能力，移除私有 `TmdbApi` 直接依赖
+- 新增音乐实体直通保护（`MusicInfo` / `MediaType.MUSIC`）与模块调用参数签名过滤（兼容 `raise_exception` 等扩展参数）
+- 同步 `v0.6.25` 性能优化：实例级共享后台 asyncio loop、元组缓存键、`ContextVar` 工作流标记、`deque` 诊断缓冲与动态推荐缓存清理
+- 插件 API 显式声明 `auth="apikey"` 与 `Response[Dict[str, Any]]` 三段式包络返回
+
 V2 用户继续使用 `plugins.v2/`，两代实现互不覆盖。
 
 ## 核心规则（先看这个）
@@ -86,6 +92,8 @@ V2 用户继续使用 `plugins.v2/`，两代实现互不覆盖。
 - `GET /api/v1/plugin/MultiRatingsRecommend/imdb/status`
 - `POST /api/v1/plugin/MultiRatingsRecommend/imdb/rebuild`
 - `POST /api/v1/plugin/MultiRatingsRecommend/imdb/unblock`
+
+V3 API 统一返回 `{ "success": bool, "message": str, "data": ... }` 三段式包络，支持 `X-API-KEY` 请求头或 `apikey` 查询参数鉴权。
 
 ## 文档索引
 

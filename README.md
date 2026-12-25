@@ -6,11 +6,11 @@
 - 订阅前先做关键词拦截 + 评分稳定性拦截
 - 减少豆瓣风控风险（缓存优先、网页兜底可控）
 
-> V2 版本：`v0.6.25`；V3 版本：`v3.1.0`（最低要求 MoviePilot `>=3.0.0`）
+> V2 版本：`v0.6.25`；V3 版本：`v3.1.1`（最低要求 MoviePilot `>=3.0.0`）
 
 ## MoviePilot V3
 
-V3 使用独立的 `plugins.v3/` 和 `package.v3.json` 实现（当前 `v3.1.0`）：
+V3 使用独立的 `plugins.v3/` 和 `package.v3.json` 实现（当前 `v3.1.1`）：
 
 - 适配 V3 的 `media_source/media_id` 统一主身份（含识别兜底、`async_recognize_media` 回查与 AniList/IMDb 来源支持）
 - 通过 `MediaChain.async_tmdb_info` 与 `MediaChain.async_convert_media_identity` 调用宿主能力，移除私有 `TmdbApi` 直接依赖

@@ -587,3 +587,70 @@ def test_kwarg_filter_freeze_and_rebuild_contract(monkeypatch: pytest.MonkeyPatc
         plugin._run_async(_inside_loop_check())
     finally:
         plugin.close()
+
+
+def test_shared_async_runner_stop_error_paths(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    import warnings
+
+    mod, plugin, _state = _load_plugin(monkeypatch, tmp_path=tmp_path)
+    try:
+        # 1. Scheduling failure closes drain_coro without RuntimeWarning
+        runner = mod._SharedAsyncRunner()
+        assert runner.run(asyncio.sleep(0, result="ready")) == "ready"
+        closed_coros: list[object] = []
+        orig_close_coro = mod._close_coro
+
+        def _track_close(coro):
+            closed_coros.append(coro)
+            return orig_close_coro(coro)
+
+        monkeypatch.setattr(mod, "_close_coro", _track_close)
+        real_rcts = asyncio.run_coroutine_threadsafe
+
+        def _fail_rcts(coro, loop):
+            raise RuntimeError("sched fail")
+
+        monkeypatch.setattr(asyncio, "run_coroutine_threadsafe", _fail_rcts)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", RuntimeWarning)
+            thread = runner._thread
+            runner.stop()
+        assert not [w for w in caught if issubclass(w.category, RuntimeWarning)]
+        assert len(closed_coros) == 1
+        assert thread is None or not thread.is_alive()
+
+        # 2. Drain wait timeout cancels future and does NOT call _close_coro on scheduled coroutine
+        closed_coros.clear()
+        monkeypatch.setattr(asyncio, "run_coroutine_threadsafe", real_rcts)
+        runner2 = mod._SharedAsyncRunner()
+        assert runner2.run(asyncio.sleep(0, result="ready2")) == "ready2"
+        cancel_calls: list[bool] = []
+
+        class _TimeoutFutureProxy:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def result(self, timeout=None):
+                # Wait for the real coroutine to settle so the test doesn't leave a
+                # cancelled-before-first-step coroutine behind when the loop stops.
+                self._inner.result(timeout=1.5)
+                raise TimeoutError("simulated drain timeout")
+
+            def cancel(self):
+                cancel_calls.append(True)
+                return self._inner.cancel()
+
+        def _proxy_rcts(coro, loop):
+            return _TimeoutFutureProxy(real_rcts(coro, loop))
+
+        monkeypatch.setattr(asyncio, "run_coroutine_threadsafe", _proxy_rcts)
+        with warnings.catch_warnings(record=True) as caught2:
+            warnings.simplefilter("always", RuntimeWarning)
+            thread2 = runner2._thread
+            runner2.stop()
+        assert not [w for w in caught2 if issubclass(w.category, RuntimeWarning)]
+        assert cancel_calls == [True]
+        assert closed_coros == []
+        assert thread2 is None or not thread2.is_alive()
+    finally:
+        plugin.close()

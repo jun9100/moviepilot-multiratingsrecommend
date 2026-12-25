@@ -291,11 +291,11 @@ def test_metadata_version_and_icon_sync(monkeypatch: pytest.MonkeyPatch, tmp_pat
         pkg_v3 = json.loads((REPO_ROOT / "package.v3.json").read_text(encoding="utf-8"))["MultiRatingsRecommend"]
         pkg_v2 = json.loads((REPO_ROOT / "package.v2.json").read_text(encoding="utf-8"))["MultiRatingsRecommend"]
 
-        assert plugin.plugin_version == "3.1.0"
+        assert plugin.plugin_version == "3.1.1"
         assert plugin.plugin_icon == pkg_v3["icon"] == "Moviepilot_A.png"
         assert pkg_v3["version"] == plugin.plugin_version
         assert pkg_v3["system_version"] == ">=3.0.0"
-        assert list(pkg_v3["history"].keys())[:2] == ["v3.1.0", "v3.0.0"]
+        assert list(pkg_v3["history"].keys())[:3] == ["v3.1.1", "v3.1.0", "v3.0.0"]
         assert pkg_v2.get("v3") is False
         assert plugin._workflow_auto_filter_enable is False
     finally:

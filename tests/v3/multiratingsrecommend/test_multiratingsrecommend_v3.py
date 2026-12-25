@@ -66,7 +66,7 @@ class _FakeMusicInfo:
         self.type = kwargs.get("type")
 
 
-def _ensure_stub_host(monkeypatch: pytest.MonkeyPatch, tmp_path: Optional[Path] = None) -> SimpleNamespace:
+def _ensure_stub_host(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> SimpleNamespace:
     for name in list(sys.modules):
         if name == "app.plugins.multiratingsrecommend" or name.startswith("app.plugins.multiratingsrecommend."):
             monkeypatch.delitem(sys.modules, name, raising=False)
@@ -151,7 +151,7 @@ def _ensure_stub_host(monkeypatch: pytest.MonkeyPatch, tmp_path: Optional[Path] 
             self._data.pop(key, None)
 
         def get_data_path(self) -> Path:
-            return tmp_path if tmp_path is not None else Path(".")
+            return tmp_path
 
     class _FakeMediaChain:
         async def async_tmdb_info(self, tmdbid: int, mtype: Any, season: Optional[int] = None):
@@ -267,8 +267,9 @@ def _ensure_stub_host(monkeypatch: pytest.MonkeyPatch, tmp_path: Optional[Path] 
 def _load_plugin(
     monkeypatch: pytest.MonkeyPatch,
     config: dict[str, Any] | None = None,
-    tmp_path: Optional[Path] = None,
+    tmp_path: Path | None = None,
 ):
+    assert tmp_path is not None, "tmp_path must be passed for test isolation"
     state = _ensure_stub_host(monkeypatch, tmp_path=tmp_path)
     mod = importlib.import_module("app.plugins.multiratingsrecommend")
     plugin = mod.MultiRatingsRecommend()
@@ -284,8 +285,8 @@ def _load_plugin(
     return mod, plugin, state
 
 
-def test_metadata_version_and_icon_sync(monkeypatch: pytest.MonkeyPatch) -> None:
-    _mod, plugin, _state = _load_plugin(monkeypatch)
+def test_metadata_version_and_icon_sync(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _mod, plugin, _state = _load_plugin(monkeypatch, tmp_path=tmp_path)
     try:
         pkg_v3 = json.loads((REPO_ROOT / "package.v3.json").read_text(encoding="utf-8"))["MultiRatingsRecommend"]
         pkg_v2 = json.loads((REPO_ROOT / "package.v2.json").read_text(encoding="utf-8"))["MultiRatingsRecommend"]
@@ -301,8 +302,8 @@ def test_metadata_version_and_icon_sync(monkeypatch: pytest.MonkeyPatch) -> None
         plugin.close()
 
 
-def test_rating_priority_and_tagline_baseline(monkeypatch: pytest.MonkeyPatch) -> None:
-    _mod, plugin, _state = _load_plugin(monkeypatch)
+def test_rating_priority_and_tagline_baseline(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _mod, plugin, _state = _load_plugin(monkeypatch, tmp_path=tmp_path)
     try:
         assert plugin._select_primary_rating({"TMDB": 8.2, "豆瓣": 6.4, "IMDb": 7.5, "Bangumi": 7.0}) == 6.4
         assert plugin._select_primary_rating({"TMDB": 5.5, "豆瓣": 7.8, "IMDb": 7.5}) == 5.5
@@ -316,8 +317,12 @@ def test_rating_priority_and_tagline_baseline(monkeypatch: pytest.MonkeyPatch) -
         plugin.close()
 
 
-def test_douban_recognize_uses_v3_media_identity(monkeypatch: pytest.MonkeyPatch) -> None:
-    _mod, plugin, state = _load_plugin(monkeypatch, {"enable_douban": True, "enable_douban_web_fallback": False})
+def test_douban_recognize_uses_v3_media_identity(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _mod, plugin, state = _load_plugin(
+        monkeypatch,
+        {"enable_douban": True, "enable_douban_web_fallback": False},
+        tmp_path=tmp_path,
+    )
     try:
         MediaSource = sys.modules["app.schemas.types"].MediaSource
         MediaType = sys.modules["app.schemas.types"].MediaType
@@ -344,8 +349,8 @@ def test_douban_recognize_uses_v3_media_identity(monkeypatch: pytest.MonkeyPatch
         plugin.close()
 
 
-def test_fallback_media_item_accepts_v3_kwargs(monkeypatch: pytest.MonkeyPatch) -> None:
-    _mod, plugin, _state = _load_plugin(monkeypatch)
+def test_fallback_media_item_accepts_v3_kwargs(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _mod, plugin, _state = _load_plugin(monkeypatch, tmp_path=tmp_path)
     try:
         MediaSource = sys.modules["app.schemas.types"].MediaSource
         MediaType = sys.modules["app.schemas.types"].MediaType
@@ -363,8 +368,8 @@ def test_fallback_media_item_accepts_v3_kwargs(monkeypatch: pytest.MonkeyPatch) 
         plugin.close()
 
 
-def test_music_passthrough_and_kwargs_filtering(monkeypatch: pytest.MonkeyPatch) -> None:
-    _mod, plugin, state = _load_plugin(monkeypatch)
+def test_music_passthrough_and_kwargs_filtering(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _mod, plugin, state = _load_plugin(monkeypatch, tmp_path=tmp_path)
     try:
         MediaSource = sys.modules["app.schemas.types"].MediaSource
         MediaType = sys.modules["app.schemas.types"].MediaType
@@ -409,8 +414,8 @@ def test_music_passthrough_and_kwargs_filtering(monkeypatch: pytest.MonkeyPatch)
         plugin.close()
 
 
-def test_anilist_module_registration_and_tmdb_conversion(monkeypatch: pytest.MonkeyPatch) -> None:
-    _mod, plugin, state = _load_plugin(monkeypatch)
+def test_anilist_module_registration_and_tmdb_conversion(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _mod, plugin, state = _load_plugin(monkeypatch, tmp_path=tmp_path)
     try:
         MediaSource = sys.modules["app.schemas.types"].MediaSource
         MediaType = sys.modules["app.schemas.types"].MediaType
@@ -440,8 +445,8 @@ def test_anilist_module_registration_and_tmdb_conversion(monkeypatch: pytest.Mon
         plugin.close()
 
 
-def test_api_envelope_contracts_and_lifecycle(monkeypatch: pytest.MonkeyPatch) -> None:
-    _mod, plugin, _state = _load_plugin(monkeypatch)
+def test_api_envelope_contracts_and_lifecycle(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _mod, plugin, _state = _load_plugin(monkeypatch, tmp_path=tmp_path)
     apis = {item["path"]: item for item in plugin.get_api()}
     for path in ("/imdb/status", "/imdb/rebuild", "/imdb/unblock"):
         assert apis[path]["auth"] == "apikey"
@@ -474,8 +479,8 @@ def test_api_envelope_contracts_and_lifecycle(monkeypatch: pytest.MonkeyPatch) -
     plugin.close()
 
 
-def test_music_list_short_circuit_returns_tuple(monkeypatch: pytest.MonkeyPatch) -> None:
-    _mod, plugin, state = _load_plugin(monkeypatch)
+def test_music_list_short_circuit_returns_tuple(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _mod, plugin, state = _load_plugin(monkeypatch, tmp_path=tmp_path)
     try:
         MediaSource = sys.modules["app.schemas.types"].MediaSource
         MediaType = sys.modules["app.schemas.types"].MediaType
@@ -507,8 +512,8 @@ def test_music_list_short_circuit_returns_tuple(monkeypatch: pytest.MonkeyPatch)
         plugin.close()
 
 
-def test_fetch_medias_marker_survives_hot_reload(monkeypatch: pytest.MonkeyPatch) -> None:
-    mod, plugin, _state = _load_plugin(monkeypatch)
+def test_fetch_medias_marker_survives_hot_reload(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    mod, plugin, _state = _load_plugin(monkeypatch, tmp_path=tmp_path)
     try:
         fake_wf_mod = types.ModuleType("app.workflow.actions.fetch_medias")
 
@@ -537,8 +542,8 @@ def test_fetch_medias_marker_survives_hot_reload(monkeypatch: pytest.MonkeyPatch
         plugin.close()
 
 
-def test_kwarg_filter_freeze_and_rebuild_contract(monkeypatch: pytest.MonkeyPatch) -> None:
-    _mod, plugin, _state = _load_plugin(monkeypatch)
+def test_kwarg_filter_freeze_and_rebuild_contract(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _mod, plugin, _state = _load_plugin(monkeypatch, tmp_path=tmp_path)
     try:
         # POSITIONAL_ONLY must be rejected by _filter_callable_kwargs
         def _fn(pos_only, /, normal=1, *, kw_only=2):
@@ -559,5 +564,26 @@ def test_kwarg_filter_freeze_and_rebuild_contract(monkeypatch: pytest.MonkeyPatc
         assert isinstance(rebuild_resp.success, bool)
         assert isinstance(rebuild_resp.data, dict)
         assert "started" in rebuild_resp.data
+
+        # _is_music_request matches string "音乐" / "music"
+        assert plugin._is_music_request({"mtype": "音乐"}) is True
+        assert plugin._is_music_request({"mtype": "music"}) is True
+
+        # _resolve_identity_pair rejects unnormalizable truthy resolved_source
+        assert plugin._resolve_identity_pair(media_source="not_a_valid source!", media_id="123") == (None, None)
+
+        # IMDb media_source backfill normalizes imdb_id
+        MediaSource = sys.modules["app.schemas.types"].MediaSource
+        imdb_media = _FakeMediaInfo(media_source=MediaSource.IMDb, media_id="TT1234567", title="NormTest")
+        plugin._enable_imdb = False
+        asyncio.run(plugin._enrich_media(imdb_media, enrich_context="list"))
+        assert imdb_media.imdb_id == "tt1234567"
+
+        # _SharedAsyncRunner self-loop guards close coroutine cleanly without hanging
+        async def _inside_loop_check():
+            with pytest.raises(RuntimeError):
+                plugin._shared_runner.run(asyncio.sleep(0))
+            assert plugin._shared_runner.run_if_running(asyncio.sleep(0)) is False
+        plugin._run_async(_inside_loop_check())
     finally:
         plugin.close()

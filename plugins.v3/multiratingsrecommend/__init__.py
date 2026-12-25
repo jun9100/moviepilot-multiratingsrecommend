@@ -124,6 +124,9 @@ class _SharedAsyncRunner:
 
     def run_if_running(self, awaitable: Awaitable[Any], timeout: float = 2.0) -> bool:
         """仅当后台循环已处于运行态时投递并等待完成，不为了收尾而新建线程。"""
+        if self.is_current_loop():
+            _close_coro(awaitable)
+            return False
         fut = self._submit_locked(awaitable, start_if_stopped=False)
         if fut is None:
             return False
@@ -165,11 +168,12 @@ class _SharedAsyncRunner:
             if pending:
                 await asyncio.gather(*pending, return_exceptions=True)
 
+        drain_coro = _drain_tasks()
         try:
-            drain_future = asyncio.run_coroutine_threadsafe(_drain_tasks(), loop)
+            drain_future = asyncio.run_coroutine_threadsafe(drain_coro, loop)
             drain_future.result(timeout=1.5)
         except Exception:
-            pass
+            _close_coro(drain_coro)
         try:
             loop.call_soon_threadsafe(loop.stop)
         except RuntimeError:
@@ -3347,6 +3351,8 @@ class MultiRatingsRecommend(_PluginBase):
             return MediaType.MOVIE
         if value in {"电视剧", "tv", "show"}:
             return MediaType.TV
+        if value in {"音乐", "music"}:
+            return getattr(MediaType, "MUSIC", None)
         return None
 
     @staticmethod

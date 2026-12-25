@@ -171,9 +171,13 @@ class _SharedAsyncRunner:
         drain_coro = _drain_tasks()
         try:
             drain_future = asyncio.run_coroutine_threadsafe(drain_coro, loop)
-            drain_future.result(timeout=1.5)
         except Exception:
             _close_coro(drain_coro)
+        else:
+            try:
+                drain_future.result(timeout=1.5)
+            except Exception:
+                drain_future.cancel()
         try:
             loop.call_soon_threadsafe(loop.stop)
         except RuntimeError:

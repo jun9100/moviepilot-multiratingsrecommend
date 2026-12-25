@@ -66,7 +66,7 @@ class _FakeMusicInfo:
         self.type = kwargs.get("type")
 
 
-def _ensure_stub_host(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+def _ensure_stub_host(monkeypatch: pytest.MonkeyPatch, tmp_path: Optional[Path] = None) -> SimpleNamespace:
     for name in list(sys.modules):
         if name == "app.plugins.multiratingsrecommend" or name.startswith("app.plugins.multiratingsrecommend."):
             monkeypatch.delitem(sys.modules, name, raising=False)
@@ -151,7 +151,7 @@ def _ensure_stub_host(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
             self._data.pop(key, None)
 
         def get_data_path(self) -> Path:
-            return REPO_ROOT / ".pytest_tmp_mrr"
+            return tmp_path if tmp_path is not None else Path(".")
 
     class _FakeMediaChain:
         async def async_tmdb_info(self, tmdbid: int, mtype: Any, season: Optional[int] = None):
@@ -264,8 +264,12 @@ def _ensure_stub_host(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     return state
 
 
-def _load_plugin(monkeypatch: pytest.MonkeyPatch, config: dict[str, Any] | None = None):
-    state = _ensure_stub_host(monkeypatch)
+def _load_plugin(
+    monkeypatch: pytest.MonkeyPatch,
+    config: dict[str, Any] | None = None,
+    tmp_path: Optional[Path] = None,
+):
+    state = _ensure_stub_host(monkeypatch, tmp_path=tmp_path)
     mod = importlib.import_module("app.plugins.multiratingsrecommend")
     plugin = mod.MultiRatingsRecommend()
     cfg = {
@@ -457,8 +461,103 @@ def test_api_envelope_contracts_and_lifecycle(monkeypatch: pytest.MonkeyPatch) -
     assert isinstance(k1, tuple)
     assert k1 == k2
 
-    # Shared runner starts and stops cleanly
+    # Shared runner starts, supports run_if_running, cancels pending tasks, and restarts cleanly
     assert plugin._run_async(asyncio.sleep(0, result="ok")) == "ok"
+    assert plugin._shared_runner.run_if_running(asyncio.sleep(0, result="yes")) is True
+    pending = plugin._shared_runner.submit(asyncio.sleep(30))
     thread = plugin._shared_runner._thread
     plugin.close()
     assert thread is None or not thread.is_alive()
+    assert pending.cancelled() or pending.done()
+    assert plugin._shared_runner.run_if_running(asyncio.sleep(0, result="nope")) is False
+    assert plugin._run_async(asyncio.sleep(0, result="restarted")) == "restarted"
+    plugin.close()
+
+
+def test_music_list_short_circuit_returns_tuple(monkeypatch: pytest.MonkeyPatch) -> None:
+    _mod, plugin, state = _load_plugin(monkeypatch)
+    try:
+        MediaSource = sys.modules["app.schemas.types"].MediaSource
+        MediaType = sys.modules["app.schemas.types"].MediaType
+        track = _FakeMusicInfo(media_source=MediaSource.MusicBrainz, media_id="mb-2", type=MediaType.MUSIC)
+
+        class _MusicMod:
+            def get_priority(self) -> int:
+                return 1
+
+            def search_medias(self, mtype=None, media_source=None):
+                return [track]
+
+            async def async_search_medias(self, mtype=None, media_source=None):
+                return [track]
+
+        state.modules["search_medias"] = [_MusicMod()]
+        state.modules["async_search_medias"] = [_MusicMod()]
+
+        sync_res = plugin._handle_sync_media_list("search_medias", mtype=MediaType.MUSIC)
+        assert isinstance(sync_res, tuple)
+        assert sync_res == (track,)
+
+        async_res = asyncio.run(
+            plugin._handle_async_media_list("async_search_medias", media_source=MediaSource.MusicBrainz)
+        )
+        assert isinstance(async_res, tuple)
+        assert async_res == (track,)
+    finally:
+        plugin.close()
+
+
+def test_fetch_medias_marker_survives_hot_reload(monkeypatch: pytest.MonkeyPatch) -> None:
+    mod, plugin, _state = _load_plugin(monkeypatch)
+    try:
+        fake_wf_mod = types.ModuleType("app.workflow.actions.fetch_medias")
+
+        class _FakeFetchAction:
+            def execute(self):
+                return mod._WORKFLOW_FETCH_ACTIVE.get()
+
+        fake_wf_mod.FetchMediasAction = _FakeFetchAction
+        monkeypatch.setitem(sys.modules, "app.workflow.actions.fetch_medias", fake_wf_mod)
+
+        # Initial wrap
+        mod._FETCH_MEDIAS_WRAPPED = False
+        mod._install_fetch_medias_marker()
+        original_cv = mod._WORKFLOW_FETCH_ACTIVE
+        assert _FakeFetchAction().execute() is True
+
+        # Simulate hot-reload: new ContextVar and flag reset
+        from contextvars import ContextVar
+
+        mod._WORKFLOW_FETCH_ACTIVE = ContextVar("reloaded_cv", default=False)
+        mod._FETCH_MEDIAS_WRAPPED = False
+        mod._install_fetch_medias_marker()
+        assert mod._WORKFLOW_FETCH_ACTIVE is original_cv
+        assert _FakeFetchAction().execute() is True
+    finally:
+        plugin.close()
+
+
+def test_kwarg_filter_freeze_and_rebuild_contract(monkeypatch: pytest.MonkeyPatch) -> None:
+    _mod, plugin, _state = _load_plugin(monkeypatch)
+    try:
+        # POSITIONAL_ONLY must be rejected by _filter_callable_kwargs
+        def _fn(pos_only, /, normal=1, *, kw_only=2):
+            return pos_only, normal, kw_only
+
+        filtered = plugin._filter_callable_kwargs(
+            _fn, {"pos_only": 1, "normal": 2, "kw_only": 3, "extra": 4}
+        )
+        assert filtered == {"normal": 2, "kw_only": 3}
+
+        # _freeze distinguishes bool from int and handles sets deterministically
+        assert plugin._freeze(True) != plugin._freeze(1)
+        assert plugin._freeze(False) != plugin._freeze(0)
+        assert plugin._freeze({"b", "a"}) == plugin._freeze({"a", "b"})
+
+        # api_imdb_rebuild returns Response envelope
+        rebuild_resp = plugin.api_imdb_rebuild()
+        assert isinstance(rebuild_resp.success, bool)
+        assert isinstance(rebuild_resp.data, dict)
+        assert "started" in rebuild_resp.data
+    finally:
+        plugin.close()

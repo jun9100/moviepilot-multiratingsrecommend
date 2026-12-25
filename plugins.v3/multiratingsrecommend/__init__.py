@@ -37,6 +37,15 @@ from app.sdk.network import AsyncRequestUtils
 from app.sdk.plugin import _PluginBase
 
 
+def _close_coro(awaitable: Any) -> None:
+    """关闭未执行的协程对象，避免触发 'coroutine was never awaited' 告警。"""
+    if inspect.iscoroutine(awaitable):
+        try:
+            awaitable.close()
+        except Exception:
+            pass
+
+
 class _SharedAsyncRunner:
     """单个插件实例复用的后台 asyncio 事件循环，避免每次同步入口重复创建 loop。"""
 
@@ -46,42 +55,83 @@ class _SharedAsyncRunner:
         self._thread: Optional[Thread] = None
         self._lock = Lock()
 
-    def _ensure_started(self) -> asyncio.AbstractEventLoop:
+    def _ensure_started_locked(self) -> asyncio.AbstractEventLoop:
+        """调用方需持有 self._lock。"""
         loop = self._loop
         if loop is not None and not loop.is_closed():
             return loop
-        with self._lock:
-            loop = self._loop
-            if loop is not None and not loop.is_closed():
-                return loop
-            loop = asyncio.new_event_loop()
-            thread = Thread(target=loop.run_forever, daemon=True, name=self._name)
-            thread.start()
-            self._loop = loop
-            self._thread = thread
-            return loop
+        loop = asyncio.new_event_loop()
+        thread = Thread(target=loop.run_forever, daemon=True, name=self._name)
+        thread.start()
+        self._loop = loop
+        self._thread = thread
+        return loop
 
-    def run(self, awaitable: Awaitable[Any]) -> Any:
-        """在后台循环执行协程并阻塞等待结果。"""
-        loop = self._ensure_started()
+    def is_current_loop(self) -> bool:
+        """判断当前调用是否正在本 runner 管理的事件循环内执行。"""
         try:
             running = asyncio.get_running_loop()
         except RuntimeError:
-            running = None
-        if running is loop:
+            return False
+        with self._lock:
+            return running is self._loop
+
+    def _submit_locked(
+        self, awaitable: Awaitable[Any], *, start_if_stopped: bool
+    ) -> Optional[ConcurrentFuture]:
+        with self._lock:
+            loop = self._loop
+            if loop is None or loop.is_closed() or not loop.is_running():
+                if not start_if_stopped:
+                    _close_coro(awaitable)
+                    return None
+                loop = self._ensure_started_locked()
+            try:
+                return asyncio.run_coroutine_threadsafe(awaitable, loop)
+            except Exception:
+                _close_coro(awaitable)
+                raise
+
+    @staticmethod
+    def _log_future_error(future: ConcurrentFuture) -> None:
+        if future.cancelled():
+            return
+        try:
+            exc = future.exception()
+        except Exception:
+            return
+        if exc is not None:
+            logger.warning(f"后台异步任务执行失败：{exc}")
+
+    def run(self, awaitable: Awaitable[Any]) -> Any:
+        """在后台循环执行协程并阻塞等待结果。"""
+        if self.is_current_loop():
+            _close_coro(awaitable)
             raise RuntimeError(
                 "_SharedAsyncRunner.run() called from inside its own loop; "
                 "use `await` directly instead."
             )
-        return asyncio.run_coroutine_threadsafe(awaitable, loop).result()
+        fut = self._submit_locked(awaitable, start_if_stopped=True)
+        assert fut is not None
+        return fut.result()
 
     def submit(self, awaitable: Awaitable[Any]) -> ConcurrentFuture:
-        """在后台循环投递异步任务并返回 Future。"""
-        loop = self._ensure_started()
-        return asyncio.run_coroutine_threadsafe(awaitable, loop)
+        """在后台循环投递异步任务并返回 Future，异常通过日志记录。"""
+        fut = self._submit_locked(awaitable, start_if_stopped=True)
+        assert fut is not None
+        fut.add_done_callback(self._log_future_error)
+        return fut
+
+    def run_if_running(self, awaitable: Awaitable[Any], timeout: float = 2.0) -> bool:
+        """仅当后台循环已处于运行态时投递并等待完成，不为了收尾而新建线程。"""
+        fut = self._submit_locked(awaitable, start_if_stopped=False)
+        if fut is None:
+            return False
+        fut.result(timeout=timeout)
+        return True
 
     def stop(self) -> None:
-        """安全停止后台循环并等待守护线程退出。"""
+        """取消未完成任务、停止后台循环，并仅在线程退出后关闭 loop。"""
         with self._lock:
             loop = self._loop
             thread = self._thread
@@ -89,16 +139,48 @@ class _SharedAsyncRunner:
             self._thread = None
         if loop is None or loop.is_closed():
             return
+
+        def _cancel_and_stop() -> None:
+            try:
+                pending = [t for t in asyncio.all_tasks(loop) if not t.done()]
+                for task in pending:
+                    task.cancel()
+            except Exception:
+                pass
+            loop.stop()
+
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is loop:
+            _cancel_and_stop()
+            return
+
+        async def _drain_tasks() -> None:
+            current = asyncio.current_task(loop)
+            pending = [t for t in asyncio.all_tasks(loop) if t is not current and not t.done()]
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+
+        try:
+            drain_future = asyncio.run_coroutine_threadsafe(_drain_tasks(), loop)
+            drain_future.result(timeout=1.5)
+        except Exception:
+            pass
         try:
             loop.call_soon_threadsafe(loop.stop)
         except RuntimeError:
             pass
         if thread is not None and thread.is_alive():
             thread.join(timeout=2.0)
-        try:
-            loop.close()
-        except Exception:
-            pass
+        if thread is None or not thread.is_alive():
+            try:
+                loop.close()
+            except Exception:
+                pass
 
 
 _WORKFLOW_FETCH_ACTIVE: ContextVar[bool] = ContextVar(
@@ -109,8 +191,8 @@ _FETCH_MEDIAS_WRAP_LOCK = Lock()
 
 
 def _install_fetch_medias_marker() -> None:
-    """包装 FetchMediasAction.execute 一次，在工作流拉取阶段标记 ContextVar。"""
-    global _FETCH_MEDIAS_WRAPPED
+    """包装 FetchMediasAction.execute 一次，在热重载时复用既有 ContextVar。"""
+    global _FETCH_MEDIAS_WRAPPED, _WORKFLOW_FETCH_ACTIVE
     if _FETCH_MEDIAS_WRAPPED:
         return
     with _FETCH_MEDIAS_WRAP_LOCK:
@@ -121,8 +203,13 @@ def _install_fetch_medias_marker() -> None:
         except Exception:
             return
         original = getattr(FetchMediasAction, "execute", None)
-        if original is None or getattr(original, "_mrr_wrapped", False):
-            _FETCH_MEDIAS_WRAPPED = True
+        if original is None:
+            return
+        if getattr(original, "_mrr_wrapped", False):
+            existing_cv = getattr(original, "_mrr_context_var", None)
+            if isinstance(existing_cv, ContextVar):
+                _WORKFLOW_FETCH_ACTIVE = existing_cv
+                _FETCH_MEDIAS_WRAPPED = True
             return
         if inspect.iscoroutinefunction(original):
             @functools.wraps(original)
@@ -141,6 +228,7 @@ def _install_fetch_medias_marker() -> None:
                 finally:
                     _WORKFLOW_FETCH_ACTIVE.reset(token)
         execute._mrr_wrapped = True  # type: ignore[attr-defined]
+        execute._mrr_context_var = _WORKFLOW_FETCH_ACTIVE  # type: ignore[attr-defined]
         FetchMediasAction.execute = execute  # type: ignore[assignment]
         _FETCH_MEDIAS_WRAPPED = True
 
@@ -307,6 +395,7 @@ class MultiRatingsRecommend(_PluginBase):
         self._workflow_auto_min_days_since_release = 14
         self._media_chain = MediaChain()
         self._shared_runner = _SharedAsyncRunner()
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._tmdb_detail_cache: Dict[Tuple[str, int], Optional[dict]] = {}
         self._tmdb_match_cache: Dict[Tuple[str, str, str], Optional[dict]] = {}
         self._imdb_rating_cache: Dict[str, Optional[float]] = {}
@@ -997,30 +1086,12 @@ class MultiRatingsRecommend(_PluginBase):
         )
         self._diagnostic_records.clear()
 
-    def _make_sync_item_handler(self, method: str):
-        def handler(*args, **kwargs):
-            return self._handle_sync_media_item(method, *args, **kwargs)
-        return handler
-
-    def _make_async_item_handler(self, method: str):
-        async def handler(*args, **kwargs):
-            return await self._handle_async_media_item(method, *args, **kwargs)
-        return handler
-
-    def _make_sync_list_handler(self, method: str):
-        def handler(*args, **kwargs):
-            return self._handle_sync_media_list(method, *args, **kwargs)
-        return handler
-
-    def _make_async_list_handler(self, method: str):
-        async def handler(*args, **kwargs):
-            return await self._handle_async_media_list(method, *args, **kwargs)
-        return handler
-
     @staticmethod
     def _freeze(value: Any) -> Any:
-        """将任意参数转换为可哈希、顺序稳定的元组键，避免热路径 JSON 序列化。"""
-        if value is None or isinstance(value, (str, int, float, bool)):
+        """将任意参数转换为可哈希、顺序稳定的元组键，区分 bool/int 并稳定排序集合。"""
+        if isinstance(value, bool):
+            return ("__bool__", value)
+        if value is None or isinstance(value, (str, int, float)):
             return value
         if isinstance(value, MediaType):
             return value.value
@@ -1033,6 +1104,9 @@ class MultiRatingsRecommend(_PluginBase):
             )
         if isinstance(value, (list, tuple)):
             return tuple(MultiRatingsRecommend._freeze(item) for item in value)
+        if isinstance(value, (set, frozenset)):
+            frozen_items = [MultiRatingsRecommend._freeze(item) for item in value]
+            return ("__set__", tuple(sorted(frozen_items, key=repr)))
         return str(value)
 
     def _build_list_cache_key(
@@ -1155,19 +1229,23 @@ class MultiRatingsRecommend(_PluginBase):
         """判断识别/搜索请求是否显式面向音乐类型或音乐元数据来源。"""
         if not kwargs:
             return False
-        if kwargs.get("mtype") == MediaType.MUSIC:
+        if cls._get_media_type(kwargs.get("mtype")) == MediaType.MUSIC:
             return True
         music_sources = {
-            MediaSource.MusicBrainz,
-            MediaSource.TheAudioDB,
-            MediaSource.DoubanMusic,
+            s
+            for s in (
+                getattr(MediaSource, "MusicBrainz", None),
+                getattr(MediaSource, "TheAudioDB", None),
+                getattr(MediaSource, "DoubanMusic", None),
+            )
+            if s is not None
         }
         source = cls._normalize_media_source(kwargs.get("media_source"))
         return source in music_sources
 
     @staticmethod
     def _filter_callable_kwargs(func: Any, kwargs: Dict[str, Any]) -> Dict[str, Any]:
-        """按目标模块函数签名过滤额外关键字参数，兼容 V3 传入 raise_exception 等参数。"""
+        """按目标模块函数签名过滤额外关键字参数，仅保留可按关键字传递的形参。"""
         if not kwargs:
             return {}
         try:
@@ -1177,7 +1255,12 @@ class MultiRatingsRecommend(_PluginBase):
         params = sig.parameters
         if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
             return kwargs
-        return {k: v for k, v in kwargs.items() if k in params}
+        allowed = {
+            name
+            for name, param in params.items()
+            if param.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        }
+        return {k: v for k, v in kwargs.items() if k in allowed}
 
     def _handle_sync_media_item(self, method: str, *args, **kwargs):
         media = self._call_system_method(method, *args, **kwargs)
@@ -1229,7 +1312,8 @@ class MultiRatingsRecommend(_PluginBase):
 
     def _handle_sync_media_list(self, method: str, *args, **kwargs):
         if self._is_music_request(kwargs):
-            return self._call_system_method(method, *args, **kwargs)
+            medias = self._call_system_method(method, *args, **kwargs)
+            return tuple(medias) if isinstance(medias, list) else medias
         cache_key = self._build_list_cache_key(method, args, kwargs)
         cached_result = self._get_list_result_cache(cache_key)
         if cached_result is not None:
@@ -1242,7 +1326,8 @@ class MultiRatingsRecommend(_PluginBase):
 
     async def _handle_async_media_list(self, method: str, *args, **kwargs):
         if self._is_music_request(kwargs):
-            return await self._async_call_system_method(method, *args, **kwargs)
+            medias = await self._async_call_system_method(method, *args, **kwargs)
+            return tuple(medias) if isinstance(medias, list) else medias
         cache_key = self._build_list_cache_key(method, args, kwargs)
         cached_result = self._get_list_result_cache(cache_key)
         if cached_result is not None:
@@ -1367,11 +1452,12 @@ class MultiRatingsRecommend(_PluginBase):
 
         ratings: Dict[str, float] = {}
         diag_on = self._enable_diagnostics
-        diagnostic_notes: List[str] = [] if diag_on else []
+        diagnostic_notes: List[str] = []
         source_label = self._source_label(media)
         media_source, media_identity = self._media_identity(media)
-        if not media.imdb_id and media_source == MediaSource.IMDb and media_identity:
-            media.imdb_id = media_identity
+        imdb_source = getattr(MediaSource, "IMDb", None)
+        if not media.imdb_id and imdb_source is not None and media_source == imdb_source and media_identity:
+            media.imdb_id = self._normalize_imdb_id(media_identity) or media_identity
         current_rating = self._normalize_rating(media.vote_average)
         if source_label and current_rating is not None:
             ratings[source_label] = current_rating
@@ -1501,7 +1587,7 @@ class MultiRatingsRecommend(_PluginBase):
             matched_tmdb = await self._get_tmdbinfo_by_bangumiid(
                 int(bangumi_id), media_type, season=media.season
             )
-        elif media_source == MediaSource.AniList and media_id:
+        elif (anilist_source := getattr(MediaSource, "AniList", None)) is not None and media_source == anilist_source and media_id:
             matched_tmdb = await self._get_tmdbinfo_by_anilistid(
                 str(media_id), media_type, season=media.season
             )
@@ -3150,12 +3236,16 @@ class MultiRatingsRecommend(_PluginBase):
         if not normalized:
             return None
         aliases = {
-            "tmdb": MediaSource.TMDB,
-            "themoviedb": MediaSource.TMDB,
-            "douban": MediaSource.Douban,
-            "bangumi": MediaSource.Bangumi,
-            "anilist": MediaSource.AniList,
-            "imdb": MediaSource.IMDb,
+            k: v
+            for k, v in {
+                "tmdb": MediaSource.TMDB,
+                "themoviedb": MediaSource.TMDB,
+                "douban": MediaSource.Douban,
+                "bangumi": MediaSource.Bangumi,
+                "anilist": getattr(MediaSource, "AniList", None),
+                "imdb": getattr(MediaSource, "IMDb", None),
+            }.items()
+            if v is not None
         }
         if normalized in aliases:
             return aliases[normalized]
@@ -3177,8 +3267,10 @@ class MultiRatingsRecommend(_PluginBase):
                 media_source=media_source,
                 media_id=media_id,
             )
-            if resolved_source and resolved_id and str(resolved_id).strip() != "0":
-                return cls._normalize_media_source(resolved_source), str(resolved_id).strip()
+            norm_source = cls._normalize_media_source(resolved_source)
+            text_resolved = str(resolved_id or "").strip()
+            if norm_source and text_resolved and text_resolved != "0":
+                return norm_source, text_resolved
         except Exception:
             pass
         source = cls._normalize_media_source(
@@ -3370,20 +3462,29 @@ class MultiRatingsRecommend(_PluginBase):
         except RuntimeError:
             loop = None
         if loop is not None:
-            loop.create_task(self._clear_recommend_cache())
+            task = loop.create_task(self._clear_recommend_cache())
+            self._bg_tasks.add(task)
+
+            def _on_done(done_task: asyncio.Task[Any]) -> None:
+                self._bg_tasks.discard(done_task)
+                if done_task.cancelled():
+                    return
+                try:
+                    exc = done_task.exception()
+                except Exception:
+                    return
+                if exc is not None:
+                    logger.warning(f"清理推荐缓存任务异常：{exc}")
+
+            task.add_done_callback(_on_done)
             return
         if wait:
-            runner_loop = self._shared_runner._loop
-            if runner_loop is not None and not runner_loop.is_closed() and runner_loop.is_running():
-                try:
-                    self._shared_runner.submit(self._clear_recommend_cache()).result(timeout=2.0)
-                except Exception as err:
-                    logger.warning(f"停止服务时等待清理推荐缓存失败：{err}")
-            else:
-                try:
+            try:
+                ran = self._shared_runner.run_if_running(self._clear_recommend_cache(), timeout=2.0)
+                if not ran:
                     asyncio.run(self._clear_recommend_cache())
-                except Exception as err:
-                    logger.warning(f"清理推荐缓存失败：{err}")
+            except Exception as err:
+                logger.warning(f"清理推荐缓存失败：{err}")
             return
         self._shared_runner.submit(self._clear_recommend_cache())
 

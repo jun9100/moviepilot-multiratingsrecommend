@@ -77,7 +77,7 @@ jobs:
           for py_file in sorted(plugin_root.rglob("*.py")):
               if "__pycache__" in py_file.parts:
                   continue
-              rel_depth = len(py_file.relative_to(plugin_root).parts) - 1
+              rel_depth = len(py_file.relative_to(plugin_root).parts)
               mod_tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
               for node in ast.walk(mod_tree):
                   if isinstance(node, ast.ImportFrom):
@@ -90,7 +90,7 @@ jobs:
                           raise AssertionError(f"Forbidden import in {py_file}: {mod}")
                       if mod:
                           for alias in node.names:
-                              if alias.name == "*" and mod == "app":
+                              if alias.name == "*" and mod in ("app", "app.sdk"):
                                   raise AssertionError(f"Forbidden wildcard import in {py_file}: from {mod} import *")
                               if alias.name != "*" and is_forbidden(f"{mod}.{alias.name}"):
                                   raise AssertionError(f"Forbidden import in {py_file}: {mod}.{alias.name}")

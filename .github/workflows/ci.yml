@@ -1,0 +1,84 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test-v3:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install test dependencies
+        run: python -m pip install --upgrade pip pytest fastapi pydantic httpx
+
+      - name: Compile check
+        run: python -m compileall -q plugins.v2 plugins.v3
+
+      - name: Verify V3 metadata and import boundaries
+        run: |
+          python - <<'PY'
+          import ast
+          import json
+          import re
+          from pathlib import Path
+
+          pkg_v2 = json.loads(Path("package.v2.json").read_text(encoding="utf-8"))["MultiRatingsRecommend"]
+          pkg_v3 = json.loads(Path("package.v3.json").read_text(encoding="utf-8"))["MultiRatingsRecommend"]
+
+          assert pkg_v2.get("v3") is False, "package.v2.json must set v3=false"
+          assert pkg_v3.get("system_version") == ">=3.0.0"
+
+          init_path = Path("plugins.v3/multiratingsrecommend/__init__.py")
+          tree = ast.parse(init_path.read_text(encoding="utf-8"))
+
+          plugin_version = None
+          plugin_icon = None
+          for node in tree.body:
+              if isinstance(node, ast.ClassDef) and node.name == "MultiRatingsRecommend":
+                  for item in node.body:
+                      if isinstance(item, ast.Assign):
+                          for target in item.targets:
+                              if isinstance(target, ast.Name) and target.id == "plugin_version":
+                                  plugin_version = item.value.value
+                              elif isinstance(target, ast.Name) and target.id == "plugin_icon":
+                                  plugin_icon = item.value.value
+          assert plugin_version == pkg_v3["version"], f"{plugin_version} != {pkg_v3['version']}"
+          assert plugin_icon == pkg_v3["icon"], f"{plugin_icon} != {pkg_v3['icon']}"
+
+          def parse_ver(v: str) -> tuple[int, ...]:
+              m = re.fullmatch(r"v?(\d+(?:\.\d+)*)", v.strip())
+              assert m, f"Invalid version: {v}"
+              parts = tuple(int(x) for x in m.group(1).split("."))
+              return parts + (0,) * max(0, 3 - len(parts))
+
+          hist_keys = list(pkg_v3["history"].keys())
+          assert hist_keys and parse_ver(hist_keys[0]) == parse_ver(plugin_version)
+          for a, b in zip(hist_keys, hist_keys[1:]):
+              assert parse_ver(a) >= parse_ver(b), f"History not descending: {a} before {b}"
+
+          forbidden = ("app.core", "app.log", "app.plugins", "app.utils", "app.helper", "app.modules", "app.adapters", "app.application", "app.runtime", "app.foundation", "app.sdk._legacy")
+          for node in ast.walk(tree):
+              mod = None
+              if isinstance(node, ast.ImportFrom):
+                  mod = node.module or ""
+              elif isinstance(node, ast.Import):
+                  for alias in node.names:
+                      if any(alias.name == p or alias.name.startswith(p + ".") for p in forbidden):
+                          raise AssertionError(f"Forbidden import: {alias.name}")
+              if mod and any(mod == p or mod.startswith(p + ".") for p in forbidden):
+                  raise AssertionError(f"Forbidden import: {mod}")
+          print("V3 metadata and import boundary check passed")
+          PY
+
+      - name: Run V3 unit tests
+        run: pytest -v tests/v3/

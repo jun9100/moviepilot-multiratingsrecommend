@@ -3,13 +3,14 @@
     "name": "全平台低分保护",
     "description": "统一接管 MoviePilot 的推荐、搜索、识别结果评分，主评分取 豆瓣 / TMDB 的低分，缺失时依次回退 IMDb、Bangumi。",
     "labels": "推荐,搜索,TMDB,IMDb,豆瓣,Bangumi,评分",
-    "version": "3.0.0",
+    "version": "3.1.0",
     "icon": "Moviepilot_A.png",
     "author": "jun9100",
     "level": 1,
     "system_version": ">=3.0.0",
     "release": false,
     "history": {
+      "v3.1.0": "适配 MoviePilot V3.3.x 并同步 v0.6.25 优化：修复豆瓣识别/兜底传参为统一 media_source/media_id、新增音乐实体直通保护与模块参数签名过滤、支持 AniList 与 IMDb 来源转换、移除私有 TmdbApi 依赖改用 MediaChain.async_tmdb_info、API 统一返回 Response 包络并声明 apikey 鉴权、同步插件图标元数据，合入实例级共享 asyncio loop、元组缓存键、ContextVar、deque 与动态推荐缓存清理。",
       "v3.0.0": "新增 MoviePilot V3 专用实现：适配统一媒体身份和跨来源媒体转换 API，保留推荐、搜索、详情评分补全及工作流过滤功能。"
     }
   }

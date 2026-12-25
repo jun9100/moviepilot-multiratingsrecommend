@@ -604,24 +604,24 @@ def test_shared_async_runner_stop_error_paths(monkeypatch: pytest.MonkeyPatch, t
             closed_coros.append(coro)
             return orig_close_coro(coro)
 
-        monkeypatch.setattr(mod, "_close_coro", _track_close)
         real_rcts = asyncio.run_coroutine_threadsafe
 
         def _fail_rcts(coro, loop):
             raise RuntimeError("sched fail")
 
-        monkeypatch.setattr(asyncio, "run_coroutine_threadsafe", _fail_rcts)
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always", RuntimeWarning)
-            thread = runner._thread
-            runner.stop()
+        with monkeypatch.context() as mp:
+            mp.setattr(mod, "_close_coro", _track_close)
+            mp.setattr(asyncio, "run_coroutine_threadsafe", _fail_rcts)
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always", RuntimeWarning)
+                thread = runner._thread
+                runner.stop()
         assert not [w for w in caught if issubclass(w.category, RuntimeWarning)]
         assert len(closed_coros) == 1
         assert thread is None or not thread.is_alive()
 
         # 2. Drain wait timeout cancels future and does NOT call _close_coro on scheduled coroutine
         closed_coros.clear()
-        monkeypatch.setattr(asyncio, "run_coroutine_threadsafe", real_rcts)
         runner2 = mod._SharedAsyncRunner()
         assert runner2.run(asyncio.sleep(0, result="ready2")) == "ready2"
         cancel_calls: list[bool] = []
@@ -643,11 +643,13 @@ def test_shared_async_runner_stop_error_paths(monkeypatch: pytest.MonkeyPatch, t
         def _proxy_rcts(coro, loop):
             return _TimeoutFutureProxy(real_rcts(coro, loop))
 
-        monkeypatch.setattr(asyncio, "run_coroutine_threadsafe", _proxy_rcts)
-        with warnings.catch_warnings(record=True) as caught2:
-            warnings.simplefilter("always", RuntimeWarning)
-            thread2 = runner2._thread
-            runner2.stop()
+        with monkeypatch.context() as mp:
+            mp.setattr(mod, "_close_coro", _track_close)
+            mp.setattr(asyncio, "run_coroutine_threadsafe", _proxy_rcts)
+            with warnings.catch_warnings(record=True) as caught2:
+                warnings.simplefilter("always", RuntimeWarning)
+                thread2 = runner2._thread
+                runner2.stop()
         assert not [w for w in caught2 if issubclass(w.category, RuntimeWarning)]
         assert cancel_calls == [True]
         assert closed_coros == []

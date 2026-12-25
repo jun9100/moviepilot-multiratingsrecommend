@@ -73,17 +73,25 @@ jobs:
           def is_forbidden(name: str) -> bool:
               return any(name == p or name.startswith(p + ".") for p in forbidden)
 
-          for py_file in sorted(Path("plugins.v3/multiratingsrecommend").rglob("*.py")):
+          plugin_root = Path("plugins.v3/multiratingsrecommend")
+          for py_file in sorted(plugin_root.rglob("*.py")):
               if "__pycache__" in py_file.parts:
                   continue
+              rel_depth = len(py_file.relative_to(plugin_root).parts) - 1
               mod_tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
               for node in ast.walk(mod_tree):
                   if isinstance(node, ast.ImportFrom):
+                      if node.level > rel_depth:
+                          raise AssertionError(f"Relative import escapes plugin root in {py_file}: level={node.level}")
+                      if node.level > 0:
+                          continue
                       mod = node.module or ""
                       if mod and is_forbidden(mod):
                           raise AssertionError(f"Forbidden import in {py_file}: {mod}")
                       if mod:
                           for alias in node.names:
+                              if alias.name == "*" and mod == "app":
+                                  raise AssertionError(f"Forbidden wildcard import in {py_file}: from {mod} import *")
                               if alias.name != "*" and is_forbidden(f"{mod}.{alias.name}"):
                                   raise AssertionError(f"Forbidden import in {py_file}: {mod}.{alias.name}")
                   elif isinstance(node, ast.Import):

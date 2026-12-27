@@ -16,9 +16,9 @@ from contextvars import ContextVar
 from datetime import date, datetime
 from itertools import islice
 from pathlib import Path
-from threading import Lock, Thread
+from threading import Lock, RLock, Thread
 from typing import Any, Awaitable, ClassVar, Dict, List, Optional, Sequence, Tuple, Type
-from urllib.parse import quote_plus
+from urllib.parse import parse_qsl, quote_plus, urlencode, urlsplit, urlunsplit
 
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
@@ -425,7 +425,7 @@ class MultiRatingsRecommend(_PluginBase):
         self._douban_rating_store: Dict[str, Dict[str, Any]] = {}
         self._douban_rate_lock = Lock()
         self._douban_next_request_at: float = 0
-        self._douban_web_quota_lock = Lock()
+        self._douban_web_quota_lock = RLock()
         self._douban_web_quota_date: str = ""
         self._douban_web_quota_count: int = 0
         self._douban_web_miss_state: Dict[str, int] = {}
@@ -438,11 +438,13 @@ class MultiRatingsRecommend(_PluginBase):
         self._imdb_dataset_status: str = "未启用"
         self._imdb_dataset_meta: Dict[str, Any] = {}
         self._imdb_dataset_lock = Lock()
+        self._imdb_dataset_schedule_lock = Lock()
         self._imdb_dataset_building = False
         self._imdb_dataset_build_thread: Optional[Thread] = None
         self._imdb_dataset_build_error = ""
         self._external_douban_status = "未启用"
         self._diagnostic_records: deque = deque(maxlen=self._DIAGNOSTIC_KEEP)
+        self._agent_tool_classes: Optional[Tuple[Any, List[Type[Any]]]] = None
 
     @staticmethod
     def _default_config() -> Dict[str, Any]:
@@ -1188,25 +1190,29 @@ class MultiRatingsRecommend(_PluginBase):
             "danger" if douban_blocked
             else ("success" if st.get("douban_web_fallback_enabled") else "muted")
         )
+        imdb_metric: Dict[str, Any] = {
+            "id": "imdb_records",
+            "label": "IMDb 索引",
+            "value": str(record_count),
+            "tone": imdb_tone,
+        }
+        if st.get("dataset_building"):
+            imdb_metric["subValue"] = "构建中"
+        cache_metric: Dict[str, Any] = {
+            "id": "list_cache",
+            "label": "列表缓存",
+            "value": f"{int(st.get('list_cache_entries') or 0)} 条" if cache_enabled else "关闭",
+            "tone": "primary" if cache_enabled else "muted",
+        }
+        if cache_enabled:
+            cache_metric["subValue"] = f"TTL {int(st.get('list_cache_ttl_seconds') or 0)}s"
         return {
             "title": "全平台低分保护",
             "subtitle": f"IMDb 来源：{st.get('imdb_source') or 'auto'}",
             "kind": "metrics",
             "metrics": [
-                {
-                    "id": "imdb_records",
-                    "label": "IMDb 索引",
-                    "value": str(record_count),
-                    "subValue": "构建中" if st.get("dataset_building") else None,
-                    "tone": imdb_tone,
-                },
-                {
-                    "id": "list_cache",
-                    "label": "列表缓存",
-                    "value": f"{int(st.get('list_cache_entries') or 0)} 条" if cache_enabled else "关闭",
-                    "subValue": f"TTL {int(st.get('list_cache_ttl_seconds') or 0)}s" if cache_enabled else None,
-                    "tone": "primary" if cache_enabled else "muted",
-                },
+                imdb_metric,
+                cache_metric,
                 {
                     "id": "douban_quota",
                     "label": "豆瓣配额",
@@ -1269,6 +1275,56 @@ class MultiRatingsRecommend(_PluginBase):
                 return await runner("plugin", func, *args, **kwargs)
             return await asyncio.to_thread(func, *args, **kwargs)
 
+        _sensitive_key_tokens = ("key", "token", "secret", "password", "cookie", "authorization")
+        _sensitive_query_tokens = ("key", "token", "secret", "password", "passwd", "cookie", "auth", "sig")
+        _url_pattern = re.compile(r"https?://[^\s\"'<>]+")
+
+        def _redact_single_url(match: re.Match) -> str:
+            raw_url = match.group(0)
+            try:
+                parts = urlsplit(raw_url)
+            except ValueError:
+                return raw_url
+            if not parts.query:
+                return raw_url
+            pairs = parse_qsl(parts.query, keep_blank_values=True)
+            changed = False
+            cleaned_pairs: List[Tuple[str, str]] = []
+            for qk, qv in pairs:
+                ql = qk.lower()
+                if any(tok in ql for tok in _sensitive_query_tokens):
+                    cleaned_pairs.append((qk, "[REDACTED]"))
+                    changed = True
+                else:
+                    cleaned_pairs.append((qk, qv))
+            if not changed:
+                return raw_url
+            return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(cleaned_pairs), parts.fragment))
+
+        def _redact_urls_in_text(text: str) -> str:
+            if "http://" not in text and "https://" not in text:
+                return text
+            return _url_pattern.sub(_redact_single_url, text)
+
+        def _sanitize_tool_data(value: Any) -> Any:
+            if isinstance(value, dict):
+                out: Dict[str, Any] = {}
+                for k, v in value.items():
+                    ks = str(k)
+                    kl = ks.lower()
+                    if any(tok in kl for tok in _sensitive_key_tokens):
+                        continue
+                    if ks == "dataset_path":
+                        out["dataset_configured"] = bool(v)
+                        continue
+                    out[ks] = _sanitize_tool_data(v)
+                return out
+            if isinstance(value, list):
+                return [_sanitize_tool_data(item) for item in value]
+            if isinstance(value, str):
+                return _redact_urls_in_text(value)
+            return value
+
         class MultiRatingsStatusTool(MoviePilotTool):
             _plugin_ref: ClassVar[Optional[weakref.ReferenceType[Any]]] = plugin_ref
             required_channel_scopes: ClassVar[tuple[str, ...]] = ()
@@ -1291,12 +1347,10 @@ class MultiRatingsRecommend(_PluginBase):
                 if inst is None:
                     return json.dumps({"success": False, "message": "插件未启用或已重载"}, ensure_ascii=False)
                 payload = await _call_blocking(self, inst._get_imdb_status_payload)
-                safe_payload = {
-                    k: v for k, v in payload.items()
-                    if "key" not in k.lower() and "token" not in k.lower() and "secret" not in k.lower()
-                }
-                if include_diagnostics:
-                    safe_payload["diagnostics"] = await _call_blocking(self, inst._diagnostic_summary_text)
+                safe_payload = _sanitize_tool_data(payload)
+                if include_diagnostics and isinstance(safe_payload, dict):
+                    diag = await _call_blocking(self, inst._diagnostic_summary_text)
+                    safe_payload["diagnostics"] = _redact_urls_in_text(str(diag))
                 return json.dumps({"success": True, "data": safe_payload}, ensure_ascii=False, default=str)
 
         class MultiRatingsRebuildImdbTool(MoviePilotTool):
@@ -1324,8 +1378,8 @@ class MultiRatingsRecommend(_PluginBase):
                 return json.dumps(
                     {
                         "success": bool(getattr(resp, "success", False)),
-                        "message": str(getattr(resp, "message", "")),
-                        "data": getattr(resp, "data", None),
+                        "message": _redact_urls_in_text(str(getattr(resp, "message", ""))),
+                        "data": _sanitize_tool_data(getattr(resp, "data", None)),
                     },
                     ensure_ascii=False,
                     default=str,
@@ -1356,8 +1410,8 @@ class MultiRatingsRecommend(_PluginBase):
                 return json.dumps(
                     {
                         "success": bool(getattr(resp, "success", False)),
-                        "message": str(getattr(resp, "message", "")),
-                        "data": getattr(resp, "data", None),
+                        "message": _redact_urls_in_text(str(getattr(resp, "message", ""))),
+                        "data": _sanitize_tool_data(getattr(resp, "data", None)),
                     },
                     ensure_ascii=False,
                     default=str,
@@ -2690,25 +2744,32 @@ class MultiRatingsRecommend(_PluginBase):
         source_path = self._get_imdb_dataset_source_path()
         if not source_path:
             return False
-        meta = self._load_imdb_dataset_meta()
-        if not force and meta and self._is_imdb_dataset_meta_current(meta, source_path):
-            self._imdb_dataset_meta = meta
-            self._imdb_dataset_status = f"已索引 {meta.get('record_count', 0)} 条"
-            return False
-        if self._imdb_dataset_building and self._imdb_dataset_build_thread and self._imdb_dataset_build_thread.is_alive():
-            return False
-        self._imdb_dataset_building = True
-        self._imdb_dataset_build_error = ""
-        self._imdb_dataset_status = "正在建立索引"
-        thread = Thread(
-            target=self._run_imdb_dataset_index_build,
-            args=(source_path, force),
-            daemon=True,
-            name="mp-imdb-index",
-        )
-        self._imdb_dataset_build_thread = thread
-        thread.start()
-        return True
+        with self._imdb_dataset_schedule_lock:
+            if not force:
+                meta = self._load_imdb_dataset_meta()
+                if meta and self._is_imdb_dataset_meta_current(meta, source_path):
+                    self._imdb_dataset_meta = meta
+                    self._imdb_dataset_status = f"已索引 {meta.get('record_count', 0)} 条"
+                    return False
+            if self._imdb_dataset_building and self._imdb_dataset_build_thread and self._imdb_dataset_build_thread.is_alive():
+                return False
+            self._imdb_dataset_building = True
+            self._imdb_dataset_build_error = ""
+            self._imdb_dataset_status = "正在建立索引"
+            thread = Thread(
+                target=self._run_imdb_dataset_index_build,
+                args=(source_path, force),
+                daemon=True,
+                name="mp-imdb-index",
+            )
+            self._imdb_dataset_build_thread = thread
+            try:
+                thread.start()
+            except Exception:
+                self._imdb_dataset_building = False
+                self._imdb_dataset_build_thread = None
+                raise
+            return True
 
     def _run_imdb_dataset_index_build(self, source_path: Path, force: bool):
         try:
@@ -2718,7 +2779,8 @@ class MultiRatingsRecommend(_PluginBase):
             self._imdb_dataset_status = f"索引失败：{err}"
             logger.error(f"IMDb 数据集后台建索引失败：{err}")
         finally:
-            self._imdb_dataset_building = False
+            with self._imdb_dataset_schedule_lock:
+                self._imdb_dataset_building = False
             if not self._imdb_dataset_build_error:
                 self._refresh_imdb_dataset_status()
 
@@ -2924,11 +2986,12 @@ class MultiRatingsRecommend(_PluginBase):
         return time.strftime("%Y-%m-%d", time.localtime())
 
     def _sync_douban_web_quota_date(self):
-        today = self._today_str()
-        if self._douban_web_quota_date != today:
-            self._douban_web_quota_date = today
-            self._douban_web_quota_count = 0
-            self._save_douban_web_quota_state()
+        with self._douban_web_quota_lock:
+            today = self._today_str()
+            if self._douban_web_quota_date != today:
+                self._douban_web_quota_date = today
+                self._douban_web_quota_count = 0
+                self._save_douban_web_quota_state()
 
     def _try_consume_douban_web_quota(self) -> bool:
         with self._douban_web_quota_lock:

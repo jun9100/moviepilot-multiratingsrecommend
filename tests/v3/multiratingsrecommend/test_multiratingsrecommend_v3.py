@@ -740,9 +740,12 @@ def test_dashboard_widgets_and_agent_tools(
             "AND HTTP://ext.example/p#/view?secret=s2&ok=1 "
             "AND https://ext.example/cap#token=fragqsec?next=/home "
             "AND https://ext.example/cap#/view?a=1?token=multiqsec "
+            "AND https://ext.example/app#https://fragdbu:fragdbp@db.example/mp "
+            "AND https://ext.example/enc?token%3Dencsec123 "
             "AND https://user:pass@[bad?token=badsec "
             "AND https://ext.example/go?redirect=https%3A%2F%2Fother.example%2F%3Fsecret%3Dnestedsec&ok=2 "
-            "AND postgresql://dbu:dbp@db.example/mp failed"
+            "AND postgresql://dbu:dbp@db.example/mp "
+            f"AND {'a://b?u=' * 250}x failed"
         )
 
         # Dashboard (empty default key and explicit key)
@@ -837,7 +840,7 @@ def test_dashboard_widgets_and_agent_tools(
         assert "diagnostics" not in status_default_json["data"]
         assert "dataset_path" not in status_default_json["data"]
         assert status_default_json["data"]["dataset_configured"] is True
-        for leaked in ("leak1", "fragsec", "user:pass", "secret=s2", "fragqsec", "multiqsec", "badsec", "nestedsec", "dbu:dbp"):
+        for leaked in ("leak1", "fragsec", "user:pass", "secret=s2", "fragqsec", "multiqsec", "fragdbu:fragdbp", "encsec123", "badsec", "nestedsec", "dbu:dbp"):
             assert leaked not in status_default
         ext_status = status_default_json["data"]["external_douban_status"]
         assert "id=42" in ext_status
@@ -1089,15 +1092,24 @@ def test_plugin_database_hardening_edge_cases(
             "prewarm_list_cache_on_startup": False,
         })
 
-        # 1. Existing newer DB row preserved over older legacy row & >64-char colliding keys migrate cleanly
+        # 1. Existing newer DB row preserved over older legacy row (distinct key, order-independent)
+        #    & >64-char colliding keys migrate cleanly for both ratings and web-miss records
         long_prefix = "9" * 64
-        plugin._remember_douban_rating(long_prefix, 8.8, "db_newer")
+        plugin._remember_douban_rating("db_keep_id", 8.8, "db_newer")
         plugin.save_data(
             plugin._DOUBAN_RATING_STORE_KEY,
             {
-                long_prefix: {"rating": 6.1, "updated_at": now - 600, "source": "legacy_older"},
-                long_prefix + "_a": {"rating": 7.2, "updated_at": now - 500, "source": "legacy_long_a"},
+                "db_keep_id": {"rating": 6.1, "updated_at": now - 600, "source": "legacy_older"},
                 long_prefix + "_b": {"rating": 9.3, "updated_at": now + 50, "source": "legacy_long_b"},
+                long_prefix + "_a": {"rating": 7.2, "updated_at": now - 500, "source": "legacy_long_a"},
+            },
+        )
+        miss_prefix = "8" * 64
+        plugin.save_data(
+            plugin._DOUBAN_WEB_MISS_STATE_KEY,
+            {
+                miss_prefix + "_a": now + 30,
+                miss_prefix + "_b": now - 30,
             },
         )
         plugin.init_plugin({
@@ -1107,8 +1119,12 @@ def test_plugin_database_hardening_edge_cases(
             "prewarm_list_cache_on_startup": False,
         })
         assert plugin.get_data(plugin._DOUBAN_RATING_STORE_KEY) is None
+        assert plugin.get_data(plugin._DOUBAN_WEB_MISS_STATE_KEY) is None
+        kept = plugin._build_cached_douban_info("db_keep_id")
+        assert kept is not None and kept["rating"]["value"] == 8.8
         cached = plugin._build_cached_douban_info(long_prefix + "_extra")
         assert cached is not None and cached["rating"]["value"] == 9.3
+        assert plugin._is_recent_douban_web_miss(miss_prefix + "_extra") is True
 
         # 2. Failed session.commit() MUST rollback and NOT mutate in-memory caches
         handle = plugin.get_database()
@@ -1144,17 +1160,33 @@ def test_plugin_database_hardening_edge_cases(
         assert "fail_miss_id" not in plugin._douban_web_miss_state
         assert "existing_miss" in plugin._douban_web_miss_state
 
-        # 3. Host missing get_database attribute entirely falls back cleanly
+        # 3. Host missing get_database attribute entirely falls back cleanly (including >64-char keys)
         class _NoDbPlugin(mod.MultiRatingsRecommend):
             get_database = None  # type: ignore[assignment]
 
         plugin_nodb = _NoDbPlugin()
+        fb_long = "7" * 70
+        plugin_nodb.save_data(
+            plugin_nodb._DOUBAN_RATING_STORE_KEY,
+            {
+                fb_long + "1": {"rating": 9.1, "updated_at": now + 20, "source": "newer"},
+                fb_long + "2": {"rating": 6.0, "updated_at": now - 20, "source": "older"},
+            },
+        )
+        plugin_nodb.save_data(
+            plugin_nodb._DOUBAN_WEB_MISS_STATE_KEY,
+            {fb_long + "1": now},
+        )
         plugin_nodb.init_plugin({
             "enable": True,
             "enable_douban": True,
             "enable_imdb": False,
             "prewarm_list_cache_on_startup": False,
         })
+        assert plugin_nodb._build_cached_douban_info(fb_long)["rating"]["value"] == 9.1
+        assert plugin_nodb._is_recent_douban_web_miss(fb_long) is True
+        plugin_nodb._clear_douban_web_miss(fb_long)
+        assert plugin_nodb._is_recent_douban_web_miss(fb_long) is False
         plugin_nodb._remember_douban_rating("8888888", 8.0, "nodb")
         assert plugin_nodb.get_data(plugin_nodb._DOUBAN_RATING_STORE_KEY)["8888888"]["rating"] == 8.0
         plugin_nodb.close()

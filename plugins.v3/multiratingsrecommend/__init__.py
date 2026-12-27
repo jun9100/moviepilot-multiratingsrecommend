@@ -1334,21 +1334,44 @@ class MultiRatingsRecommend(_PluginBase):
 
         _sensitive_key_tokens = ("key", "token", "secret", "password", "cookie", "authorization")
         _sensitive_query_tokens = ("key", "token", "secret", "password", "passwd", "cookie", "auth", "sig")
-        _url_pattern = re.compile(r"[a-z][a-z0-9+.-]*://[^\s\"'<>]+", re.IGNORECASE)
+        _url_pattern = re.compile(r"(?<![a-z0-9+.-])[a-z][a-z0-9+.-]{0,31}://[^\s\"'<>]+", re.IGNORECASE)
+        _max_redact_depth = 4
 
-        def _redact_query_pairs(query: str) -> Tuple[str, bool]:
+        def _redact_query_pairs(query: str, _depth: int = 0) -> Tuple[str, bool]:
             if not query:
                 return query, False
+            segments = query.split("?")
+            if len(segments) > 1:
+                changed_any = False
+                cleaned_segs: List[str] = []
+                for seg in segments:
+                    new_seg, seg_changed = _redact_query_pairs(seg, _depth=_depth)
+                    cleaned_segs.append(new_seg)
+                    changed_any = changed_any or seg_changed
+                if not changed_any:
+                    return query, False
+                return "?".join(cleaned_segs), True
             pairs = parse_qsl(query, keep_blank_values=True)
             changed = False
             cleaned_pairs: List[Tuple[str, str]] = []
             for qk, qv in pairs:
                 ql = qk.lower()
                 if any(tok in ql for tok in _sensitive_query_tokens):
-                    cleaned_pairs.append((qk, "[REDACTED]"))
+                    if "=" in qk:
+                        key_part = qk.split("=", 1)[0]
+                        cleaned_pairs.append((key_part, "[REDACTED]"))
+                    else:
+                        cleaned_pairs.append((qk, "[REDACTED]"))
                     changed = True
+                elif "://" in qk and not qv:
+                    redacted_qk = _redact_urls_in_text(qk, _depth=_depth + 1)
+                    if redacted_qk != qk:
+                        cleaned_pairs.append((redacted_qk, qv))
+                        changed = True
+                    else:
+                        cleaned_pairs.append((qk, qv))
                 elif "://" in qv:
-                    redacted_qv = _redact_urls_in_text(qv)
+                    redacted_qv = _redact_urls_in_text(qv, _depth=_depth + 1)
                     if redacted_qv != qv:
                         cleaned_pairs.append((qk, redacted_qv))
                         changed = True
@@ -1360,12 +1383,14 @@ class MultiRatingsRecommend(_PluginBase):
                 return query, False
             return urlencode(cleaned_pairs), True
 
-        def _redact_single_url(match: re.Match) -> str:
+        def _redact_single_url(match: re.Match, _depth: int = 0) -> str:
             raw_url = match.group(0)
+            if _depth >= _max_redact_depth:
+                return "[REDACTED_URL]" if ("@" in raw_url or "=" in raw_url or "://" in raw_url) else raw_url
             try:
                 parts = urlsplit(raw_url)
             except ValueError:
-                return "[REDACTED_URL]" if ("@" in raw_url or "=" in raw_url) else raw_url
+                return "[REDACTED_URL]"
             netloc = parts.netloc
             query = parts.query
             fragment = parts.fragment
@@ -1375,23 +1400,34 @@ class MultiRatingsRecommend(_PluginBase):
                 netloc = f"[REDACTED]@{hostport}"
                 changed = True
             if query:
-                new_query, q_changed = _redact_query_pairs(query)
+                new_query, q_changed = _redact_query_pairs(query, _depth=_depth)
                 if q_changed:
                     query = new_query
                     changed = True
             if fragment:
                 frag_parts = fragment.split("?")
                 frag_changed = False
-                if "=" in frag_parts[0]:
-                    new_head, head_changed = _redact_query_pairs(frag_parts[0])
+                if "=" in frag_parts[0] or "%3d" in frag_parts[0].lower():
+                    new_head, head_changed = _redact_query_pairs(frag_parts[0], _depth=_depth)
                     if head_changed:
                         frag_parts[0] = new_head
                         frag_changed = True
-                for idx in range(1, len(frag_parts)):
-                    new_seg, seg_changed = _redact_query_pairs(frag_parts[idx])
-                    if seg_changed:
-                        frag_parts[idx] = new_seg
+                elif "://" in frag_parts[0]:
+                    new_head = _redact_urls_in_text(frag_parts[0], _depth=_depth + 1)
+                    if new_head != frag_parts[0]:
+                        frag_parts[0] = new_head
                         frag_changed = True
+                for idx in range(1, len(frag_parts)):
+                    if "=" in frag_parts[idx] or "%3d" in frag_parts[idx].lower():
+                        new_seg, seg_changed = _redact_query_pairs(frag_parts[idx], _depth=_depth)
+                        if seg_changed:
+                            frag_parts[idx] = new_seg
+                            frag_changed = True
+                    elif "://" in frag_parts[idx]:
+                        new_seg = _redact_urls_in_text(frag_parts[idx], _depth=_depth + 1)
+                        if new_seg != frag_parts[idx]:
+                            frag_parts[idx] = new_seg
+                            frag_changed = True
                 if frag_changed:
                     fragment = "?".join(frag_parts)
                     changed = True
@@ -1399,10 +1435,12 @@ class MultiRatingsRecommend(_PluginBase):
                 return raw_url
             return urlunsplit((parts.scheme, netloc, parts.path, query, fragment))
 
-        def _redact_urls_in_text(text: str) -> str:
+        def _redact_urls_in_text(text: str, _depth: int = 0) -> str:
             if not text or "://" not in text:
                 return text
-            return _url_pattern.sub(_redact_single_url, text)
+            if _depth >= _max_redact_depth:
+                return "[REDACTED_URL]"
+            return _url_pattern.sub(lambda m: _redact_single_url(m, _depth=_depth), text)
 
         def _sanitize_tool_data(value: Any) -> Any:
             if isinstance(value, dict):
@@ -3085,7 +3123,7 @@ class MultiRatingsRecommend(_PluginBase):
             store: Dict[str, Dict[str, Any]] = {}
             if isinstance(data, dict):
                 for raw_id, raw_value in data.items():
-                    douban_id = str(raw_id or "").strip()
+                    douban_id = str(raw_id or "").strip()[:64]
                     if not douban_id:
                         continue
                     rating = None
@@ -3102,11 +3140,13 @@ class MultiRatingsRecommend(_PluginBase):
                         rating = self._normalize_rating(raw_value)
                     if rating is None:
                         continue
-                    store[douban_id] = {
-                        "rating": rating,
-                        "updated_at": updated_at,
-                        "source": source,
-                    }
+                    existing = store.get(douban_id)
+                    if existing is None or updated_at >= int(existing.get("updated_at") or 0):
+                        store[douban_id] = {
+                            "rating": rating,
+                            "updated_at": updated_at,
+                            "source": source,
+                        }
             self._douban_rating_store = store
             self._trim_douban_rating_store()
 
@@ -3142,7 +3182,7 @@ class MultiRatingsRecommend(_PluginBase):
                                 for row in session.execute(select(DoubanWebMissRecord)).scalars().all()
                             }
                             for raw_id, raw_ts in legacy_raw.items():
-                                douban_id = str(raw_id or "").strip()
+                                douban_id = str(raw_id or "").strip()[:64]
                                 if not douban_id:
                                     continue
                                 try:
@@ -3151,11 +3191,11 @@ class MultiRatingsRecommend(_PluginBase):
                                     ts = 0
                                 if ts < threshold or ts <= 0:
                                     continue
-                                existing = existing_map.get(douban_id[:64])
+                                existing = existing_map.get(douban_id)
                                 if existing is None:
-                                    rec = DoubanWebMissRecord(douban_id=douban_id[:64], missed_at=ts)
+                                    rec = DoubanWebMissRecord(douban_id=douban_id, missed_at=ts)
                                     session.add(rec)
-                                    existing_map[douban_id[:64]] = rec
+                                    existing_map[douban_id] = rec
                                 elif ts > int(existing.missed_at or 0):
                                     existing.missed_at = ts
                             session.flush()
@@ -3183,14 +3223,14 @@ class MultiRatingsRecommend(_PluginBase):
             state: Dict[str, int] = {}
             if isinstance(data, dict):
                 for raw_id, raw_ts in data.items():
-                    douban_id = str(raw_id or "").strip()
+                    douban_id = str(raw_id or "").strip()[:64]
                     if not douban_id:
                         continue
                     try:
                         ts = int(raw_ts or 0)
                     except (TypeError, ValueError):
                         ts = 0
-                    if ts > 0:
+                    if ts > 0 and ts >= state.get(douban_id, 0):
                         state[douban_id] = ts
             self._douban_web_miss_state = state
             self._trim_douban_web_miss_state()
@@ -3346,7 +3386,15 @@ class MultiRatingsRecommend(_PluginBase):
             normalized: Dict[str, Dict[str, Any]] = {}
             for raw_did, rec in self._douban_rating_store.items():
                 did = str(raw_did or "").strip()[:64]
-                if did and isinstance(rec, dict):
+                if not did or not isinstance(rec, dict):
+                    continue
+                existing_rec = normalized.get(did)
+                try:
+                    rec_ts = int(rec.get("updated_at") or 0)
+                except (TypeError, ValueError):
+                    rec_ts = 0
+                existing_ts = int(existing_rec.get("updated_at") or 0) if existing_rec else -1
+                if existing_rec is None or rec_ts >= existing_ts:
                     normalized[did] = rec
             with handle.session() as session:
                 try:

@@ -12,9 +12,25 @@ from typing import Any, Generic, Optional, TypeVar
 
 import pytest
 from pydantic import BaseModel
+from sqlalchemy import create_engine, inspect as sa_inspect, select
+from sqlalchemy.orm import DeclarativeBase, Session, scoped_session, sessionmaker
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 V3_PLUGINS_ROOT = REPO_ROOT / "plugins.v3"
+
+_OPEN_STUB_ENGINES: list[Any] = []
+
+
+@pytest.fixture(autouse=True)
+def _dispose_stub_db_engines():
+    """Dispose all SQLite engines created by stubbed app.sdk.database after each test."""
+    yield
+    while _OPEN_STUB_ENGINES:
+        engine = _OPEN_STUB_ENGINES.pop()
+        try:
+            engine.dispose()
+        except Exception:
+            pass
 
 
 class _FakeMediaInfo:
@@ -133,9 +149,37 @@ def _ensure_stub_host(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Simple
         def get_running_modules(self, method: str):
             return list(state.modules.get(method, []))
 
+    class _PluginDBHandle:
+        def __init__(self, db_path: Path) -> None:
+            self.plugin_id = "MultiRatingsRecommend"
+            self.db_path = db_path
+            self.schema = None
+            self.owns_engine = True
+            self.engine = create_engine(f"sqlite:///{db_path}", future=True)
+            _OPEN_STUB_ENGINES.append(self.engine)
+            self.session_factory = sessionmaker(bind=self.engine)
+            self.scoped_session_factory = scoped_session(self.session_factory)
+
+        def session(self) -> Session:
+            return self.session_factory()
+
+        def scoped_session(self) -> Session:
+            return self.scoped_session_factory()
+
+        def dispose(self) -> None:
+            self.scoped_session_factory.remove()
+            self.engine.dispose()
+
+    def _plugin_declarative_base():
+        class _PluginBaseModel(DeclarativeBase):
+            pass
+
+        return _PluginBaseModel
+
     class _FakePluginBase:
         def __init__(self) -> None:
             self._data: dict[str, Any] = {}
+            self._db_handle: Optional[_PluginDBHandle] = None
             self.chain = SimpleNamespace(modulemanager=_FakeModuleManager())
 
         def update_config(self, _conf: dict[str, Any]) -> None:
@@ -152,6 +196,11 @@ def _ensure_stub_host(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Simple
 
         def get_data_path(self) -> Path:
             return tmp_path
+
+        def get_database(self) -> _PluginDBHandle:
+            if self._db_handle is None:
+                self._db_handle = _PluginDBHandle(tmp_path / "plugin.db")
+            return self._db_handle
 
     class _FakeMediaChain:
         async def async_tmdb_info(self, tmdbid: int, mtype: Any, season: Optional[int] = None):
@@ -246,6 +295,10 @@ def _ensure_stub_host(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Simple
     log_mod.logger = _Logger()
     monkeypatch.setitem(sys.modules, "app.sdk.logging", log_mod)
 
+    db_mod = types.ModuleType("app.sdk.database")
+    db_mod.plugin_declarative_base = _plugin_declarative_base
+    monkeypatch.setitem(sys.modules, "app.sdk.database", db_mod)
+
     media_mod = types.ModuleType("app.sdk.media")
     media_mod.MediaInfo = _FakeMediaInfo
     media_mod.MusicInfo = _FakeMusicInfo
@@ -291,11 +344,11 @@ def test_metadata_version_and_icon_sync(monkeypatch: pytest.MonkeyPatch, tmp_pat
         pkg_v3 = json.loads((REPO_ROOT / "package.v3.json").read_text(encoding="utf-8"))["MultiRatingsRecommend"]
         pkg_v2 = json.loads((REPO_ROOT / "package.v2.json").read_text(encoding="utf-8"))["MultiRatingsRecommend"]
 
-        assert plugin.plugin_version == "3.2.0"
+        assert plugin.plugin_version == "3.3.0"
         assert plugin.plugin_icon == pkg_v3["icon"] == "Moviepilot_A.png"
         assert pkg_v3["version"] == plugin.plugin_version
         assert pkg_v3["system_version"] == ">=3.0.0"
-        assert list(pkg_v3["history"].keys())[:4] == ["v3.2.0", "v3.1.1", "v3.1.0", "v3.0.0"]
+        assert list(pkg_v3["history"].keys())[:5] == ["v3.3.0", "v3.2.0", "v3.1.1", "v3.1.0", "v3.0.0"]
         assert pkg_v2.get("v3") is False
         assert plugin._workflow_auto_filter_enable is False
     finally:
@@ -683,7 +736,8 @@ def test_dashboard_widgets_and_agent_tools(
         plugin._imdb_block_reason = "rate limited"
         plugin._douban_blocked_until = _time.time() + 600
         plugin._external_douban_status = (
-            "最近错误：GET https://ext.example/api?apikey=leak123&token=tok456&id=42 failed"
+            "最近错误：GET HTTPS://user:pass@ext.example/api?APIKEY=leak1&id=42#token=fragsec&tab=1 "
+            "AND HTTP://ext.example/p#/view?secret=s2&ok=1 failed"
         )
 
         # Dashboard (empty default key and explicit key)
@@ -778,8 +832,12 @@ def test_dashboard_widgets_and_agent_tools(
         assert "diagnostics" not in status_default_json["data"]
         assert "dataset_path" not in status_default_json["data"]
         assert status_default_json["data"]["dataset_configured"] is True
-        assert "leak123" not in status_default and "tok456" not in status_default
-        assert "id=42" in status_default_json["data"]["external_douban_status"]
+        for leaked in ("leak1", "fragsec", "user:pass", "secret=s2"):
+            assert leaked not in status_default
+        ext_status = status_default_json["data"]["external_douban_status"]
+        assert "id=42" in ext_status
+        assert "tab=1" in ext_status
+        assert "ok=1" in ext_status
 
         status_out = asyncio.run(by_name["multi_ratings_status"].run(include_diagnostics=True))
         status_json = json.loads(status_out)
@@ -788,24 +846,43 @@ def test_dashboard_widgets_and_agent_tools(
         assert "diagnostics" in status_json["data"]
         assert secret_omdb_key not in status_out
 
-        # Rebuild & unblock also redact dataset_path & URL secrets
+        # Rebuild & unblock also redact dataset_path & URL secrets (join thread inside monkeypatch context)
         with monkeypatch.context() as mp:
             mp.setattr(plugin, "_ensure_imdb_dataset_index", lambda _p, force=False: tmp_path / "idx.sqlite3")
             mp.setattr(plugin, "_refresh_imdb_dataset_status", lambda: None)
             rebuild_raw = asyncio.run(by_name["multi_ratings_rebuild_imdb"].run())
+            if plugin._imdb_dataset_build_thread is not None:
+                plugin._imdb_dataset_build_thread.join(timeout=2.0)
         rebuild_out = json.loads(rebuild_raw)
         assert "success" in rebuild_out and "data" in rebuild_out
         assert "dataset_path" not in rebuild_raw
-        assert "leak123" not in rebuild_raw and "tok456" not in rebuild_raw
-        if plugin._imdb_dataset_build_thread is not None:
-            plugin._imdb_dataset_build_thread.join(timeout=2.0)
+        for leaked in ("leak1", "fragsec", "user:pass", "secret=s2"):
+            assert leaked not in rebuild_raw
+
+        # thread.start() failure must reset building/thread/status and record error
+        class _FailThread:
+            def __init__(self, *args, **kwargs) -> None:
+                pass
+
+            def start(self) -> None:
+                raise RuntimeError("boom start")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(_mod, "Thread", _FailThread)
+            with pytest.raises(RuntimeError, match="boom start"):
+                plugin._schedule_imdb_dataset_index_build(force=True)
+        assert plugin._imdb_dataset_building is False
+        assert plugin._imdb_dataset_build_thread is None
+        assert plugin._imdb_dataset_build_error == "boom start"
+        assert plugin._imdb_dataset_status == "索引失败：boom start"
 
         unblock_raw = asyncio.run(by_name["multi_ratings_unblock_omdb"].run())
         unblock_out = json.loads(unblock_raw)
         assert unblock_out["success"] is True
         assert plugin._imdb_blocked_until == 0
         assert "dataset_path" not in unblock_raw
-        assert "leak123" not in unblock_raw and "tok456" not in unblock_raw
+        for leaked in ("leak1", "fragsec", "user:pass", "secret=s2"):
+            assert leaked not in unblock_raw
 
         # Concurrent _schedule_imdb_dataset_index_build(force=True) launches at most 1 build
         started_event = threading.Event()
@@ -873,3 +950,110 @@ def test_dashboard_widgets_and_agent_tools(
     finally:
         plugin.close()
         assert plugin._agent_tool_classes is None
+
+
+def test_plugin_database_models_and_legacy_migration(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import time as _time
+
+    _ensure_stub_host(monkeypatch, tmp_path=tmp_path)
+    mod = importlib.import_module("app.plugins.multiratingsrecommend")
+    plugin = mod.MultiRatingsRecommend()
+    try:
+        assert plugin.get_database_models() == [mod.DoubanRatingRecord, mod.DoubanWebMissRecord]
+
+        now = int(_time.time())
+        expired_ts = now - plugin._DOUBAN_WEB_MISS_COOLDOWN_SECONDS - 60
+
+        # Seed legacy PluginData before init_plugin (simulates upgrade from v3.2.0)
+        plugin.save_data(
+            plugin._DOUBAN_RATING_STORE_KEY,
+            {
+                "1292052": {"rating": 9.7, "updated_at": now, "source": "legacy"},
+                "bad": {"rating": None, "updated_at": now, "source": "skip"},
+            },
+        )
+        plugin.save_data(
+            plugin._DOUBAN_WEB_MISS_STATE_KEY,
+            {
+                "miss_fresh": now,
+                "miss_expired": expired_ts,
+            },
+        )
+
+        # Host runs init_plugin() BEFORE ensure_database(); tables must be created lazily
+        plugin.init_plugin({
+            "enable": True,
+            "enable_douban": True,
+            "enable_imdb": False,
+            "prewarm_list_cache_on_startup": False,
+        })
+
+        # Legacy keys cleared only after DB commit
+        assert plugin.get_data(plugin._DOUBAN_RATING_STORE_KEY) is None
+        assert plugin.get_data(plugin._DOUBAN_WEB_MISS_STATE_KEY) is None
+
+        handle = plugin.get_database()
+        tables = set(sa_inspect(handle.engine).get_table_names())
+        assert {"douban_rating_cache", "douban_web_miss_state"}.issubset(tables)
+
+        with handle.session() as session:
+            rating_ids = list(session.execute(select(mod.DoubanRatingRecord.douban_id)).scalars().all())
+            miss_ids = list(session.execute(select(mod.DoubanWebMissRecord.douban_id)).scalars().all())
+        assert rating_ids == ["1292052"]
+        assert miss_ids == ["miss_fresh"]
+
+        # Single-row writes must NOT invoke save_data()
+        save_calls: list[str] = []
+        orig_save = plugin.save_data
+        with monkeypatch.context() as mp:
+            mp.setattr(plugin, "save_data", lambda k, v: (save_calls.append(k), orig_save(k, v)))
+            plugin._remember_douban_rating("26752088", 9.0, "web")
+            plugin._mark_douban_web_miss("miss_new")
+            plugin._clear_douban_web_miss("miss_fresh")
+        assert plugin._DOUBAN_RATING_STORE_KEY not in save_calls
+        assert plugin._DOUBAN_WEB_MISS_STATE_KEY not in save_calls
+
+        # Trim limit enforced in DB (advance clock deterministically to verify newest rows are kept)
+        with monkeypatch.context() as mp:
+            mp.setattr(plugin, "_DOUBAN_RATING_STORE_LIMIT", 2)
+            mp.setattr(_time, "time", lambda: now + 10)
+            plugin._remember_douban_rating("3000001", 8.1, "s1")
+            mp.setattr(_time, "time", lambda: now + 20)
+            plugin._remember_douban_rating("3000002", 8.2, "s2")
+        with handle.session() as session:
+            remaining = {r.douban_id for r in session.execute(select(mod.DoubanRatingRecord)).scalars().all()}
+            assert remaining == {"3000001", "3000002"}
+
+        plugin.close()
+
+        # Reload with fresh plugin instance sharing the same plugin.db
+        plugin2 = mod.MultiRatingsRecommend()
+        plugin2._db_handle = plugin._db_handle
+        plugin2.init_plugin({
+            "enable": True,
+            "enable_douban": True,
+            "enable_imdb": False,
+            "prewarm_list_cache_on_startup": False,
+        })
+        assert plugin2._is_recent_douban_web_miss("miss_new") is True
+        assert plugin2._is_recent_douban_web_miss("miss_fresh") is False
+        assert "3000002" in plugin2._douban_rating_store
+        plugin2.close()
+
+        # Fallback when get_database returns None
+        plugin_fb = mod.MultiRatingsRecommend()
+        with monkeypatch.context() as mp:
+            mp.setattr(plugin_fb, "get_database", lambda: None)
+            plugin_fb.init_plugin({
+                "enable": True,
+                "enable_douban": True,
+                "enable_imdb": False,
+                "prewarm_list_cache_on_startup": False,
+            })
+            plugin_fb._remember_douban_rating("9999999", 7.7, "fb")
+            assert plugin_fb.get_data(plugin_fb._DOUBAN_RATING_STORE_KEY)["9999999"]["rating"] == 7.7
+            plugin_fb.close()
+    finally:
+        plugin.close()

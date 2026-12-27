@@ -22,12 +22,15 @@ from urllib.parse import parse_qsl, quote_plus, urlencode, urlsplit, urlunsplit
 
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
+from sqlalchemy import Float, Integer, String, delete, select
+from sqlalchemy.orm import Mapped, mapped_column
 
 from app.chain.media import MediaChain
 from app.chain.recommend import RecommendChain
 from app.schemas.response import Response
 from app.schemas.types import MediaSource, MediaType
 from app.schemas.workflow import ActionExecution
+from app.sdk.database import plugin_declarative_base
 from app.sdk.logging import logger
 from app.sdk.media import (
     MediaInfo,
@@ -37,6 +40,28 @@ from app.sdk.media import (
 )
 from app.sdk.network import AsyncRequestUtils
 from app.sdk.plugin import _PluginBase
+
+_PluginDBBase = plugin_declarative_base()
+
+
+class DoubanRatingRecord(_PluginDBBase):
+    """插件自有数据库中的豆瓣评分缓存表。"""
+
+    __tablename__ = "douban_rating_cache"
+
+    douban_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    rating: Mapped[float] = mapped_column(Float, nullable=False)
+    source: Mapped[str] = mapped_column(String(128), nullable=False, default="")
+    updated_at: Mapped[int] = mapped_column(Integer, nullable=False, default=0, index=True)
+
+
+class DoubanWebMissRecord(_PluginDBBase):
+    """插件自有数据库中的豆瓣网页兜底未命中冷却表。"""
+
+    __tablename__ = "douban_web_miss_state"
+
+    douban_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    missed_at: Mapped[int] = mapped_column(Integer, nullable=False, default=0, index=True)
 
 
 def _close_coro(awaitable: Any) -> None:
@@ -255,7 +280,7 @@ class MultiRatingsRecommend(_PluginBase):
     plugin_name = "全平台低分保护"
     plugin_desc = "统一接管推荐、搜索、识别结果评分，主评分取 豆瓣 / TMDB 的低分，缺失时依次回退 IMDb、Bangumi。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.2.0"
+    plugin_version = "3.3.0"
     plugin_author = "jun9100"
     author_url = "https://github.com/jun9100"
     plugin_config_prefix = "multiratingsrecommend_"
@@ -423,12 +448,15 @@ class MultiRatingsRecommend(_PluginBase):
         self._douban_blocked_until: float = 0
         self._douban_block_reason: str = ""
         self._douban_rating_store: Dict[str, Dict[str, Any]] = {}
+        self._douban_store_lock = RLock()
         self._douban_rate_lock = Lock()
         self._douban_next_request_at: float = 0
         self._douban_web_quota_lock = RLock()
         self._douban_web_quota_date: str = ""
         self._douban_web_quota_count: int = 0
         self._douban_web_miss_state: Dict[str, int] = {}
+        self._db_init_lock = Lock()
+        self._db_ready_engine: Optional[Any] = None
         self._list_cache_lock = Lock()
         self._list_result_cache: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
         self._list_prewarm_thread: Optional[Thread] = None
@@ -474,6 +502,35 @@ class MultiRatingsRecommend(_PluginBase):
             "workflow_auto_min_vote_count": 100,
             "workflow_auto_min_days_since_release": 14,
         }
+
+    def get_database_models(self) -> List[Type[Any]]:
+        """声明插件自有数据库模型（豆瓣评分缓存与网页未命中冷却状态）。"""
+        return [DoubanRatingRecord, DoubanWebMissRecord]
+
+    def _get_db_handle(self) -> Optional[Any]:
+        """获取插件自有数据库句柄，并在宿主建库前按需懒创建表结构。"""
+        getter = getattr(self, "get_database", None)
+        if not callable(getter):
+            return None
+        handle = getter()
+        if handle is None:
+            return None
+        engine = getattr(handle, "engine", None)
+        if engine is None:
+            return None
+        if self._db_ready_engine is not engine:
+            with self._db_init_lock:
+                if self._db_ready_engine is not engine:
+                    _PluginDBBase.metadata.create_all(bind=engine, checkfirst=True)
+                    self._db_ready_engine = engine
+        return handle
+
+    def _clear_legacy_data_key(self, key: str) -> None:
+        deleter = getattr(self, "del_data", None)
+        if callable(deleter):
+            deleter(key)
+        else:
+            self.save_data(key, {})
 
     def init_plugin(self, config: dict = None):
         conf = self._default_config()
@@ -1277,17 +1334,12 @@ class MultiRatingsRecommend(_PluginBase):
 
         _sensitive_key_tokens = ("key", "token", "secret", "password", "cookie", "authorization")
         _sensitive_query_tokens = ("key", "token", "secret", "password", "passwd", "cookie", "auth", "sig")
-        _url_pattern = re.compile(r"https?://[^\s\"'<>]+")
+        _url_pattern = re.compile(r"https?://[^\s\"'<>]+", re.IGNORECASE)
 
-        def _redact_single_url(match: re.Match) -> str:
-            raw_url = match.group(0)
-            try:
-                parts = urlsplit(raw_url)
-            except ValueError:
-                return raw_url
-            if not parts.query:
-                return raw_url
-            pairs = parse_qsl(parts.query, keep_blank_values=True)
+        def _redact_query_pairs(query: str) -> Tuple[str, bool]:
+            if not query:
+                return query, False
+            pairs = parse_qsl(query, keep_blank_values=True)
             changed = False
             cleaned_pairs: List[Tuple[str, str]] = []
             for qk, qv in pairs:
@@ -1298,11 +1350,46 @@ class MultiRatingsRecommend(_PluginBase):
                 else:
                     cleaned_pairs.append((qk, qv))
             if not changed:
+                return query, False
+            return urlencode(cleaned_pairs), True
+
+        def _redact_single_url(match: re.Match) -> str:
+            raw_url = match.group(0)
+            try:
+                parts = urlsplit(raw_url)
+            except ValueError:
                 return raw_url
-            return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(cleaned_pairs), parts.fragment))
+            netloc = parts.netloc
+            query = parts.query
+            fragment = parts.fragment
+            changed = False
+            if "@" in netloc:
+                _, hostport = netloc.rsplit("@", 1)
+                netloc = f"[REDACTED]@{hostport}"
+                changed = True
+            if query:
+                new_query, q_changed = _redact_query_pairs(query)
+                if q_changed:
+                    query = new_query
+                    changed = True
+            if fragment:
+                if "?" in fragment:
+                    frag_path, frag_query = fragment.split("?", 1)
+                    new_frag_query, f_changed = _redact_query_pairs(frag_query)
+                    if f_changed:
+                        fragment = f"{frag_path}?{new_frag_query}"
+                        changed = True
+                elif "=" in fragment:
+                    new_frag, f_changed = _redact_query_pairs(fragment)
+                    if f_changed:
+                        fragment = new_frag
+                        changed = True
+            if not changed:
+                return raw_url
+            return urlunsplit((parts.scheme, netloc, parts.path, query, fragment))
 
         def _redact_urls_in_text(text: str) -> str:
-            if "http://" not in text and "https://" not in text:
+            if not text or "://" not in text:
                 return text
             return _url_pattern.sub(_redact_single_url, text)
 
@@ -1427,6 +1514,7 @@ class MultiRatingsRecommend(_PluginBase):
 
     def stop_service(self):
         self._agent_tool_classes = None
+        self._db_ready_engine = None
         self._reset_runtime_cache()
         self._trigger_recommend_cache_clear(wait=True)
         self._shared_runner.stop()
@@ -2765,9 +2853,11 @@ class MultiRatingsRecommend(_PluginBase):
             self._imdb_dataset_build_thread = thread
             try:
                 thread.start()
-            except Exception:
+            except Exception as err:
                 self._imdb_dataset_building = False
                 self._imdb_dataset_build_thread = None
+                self._imdb_dataset_build_error = str(err)
+                self._imdb_dataset_status = f"索引失败：{err}"
                 raise
             return True
 
@@ -2907,34 +2997,107 @@ class MultiRatingsRecommend(_PluginBase):
         return payload
 
     def _load_douban_rating_store(self):
-        data = self.get_data(self._DOUBAN_RATING_STORE_KEY) or {}
-        store: Dict[str, Dict[str, Any]] = {}
-        if isinstance(data, dict):
-            for raw_id, raw_value in data.items():
-                douban_id = str(raw_id or "").strip()
-                if not douban_id:
-                    continue
-                rating = None
-                updated_at = 0
-                source = ""
-                if isinstance(raw_value, dict):
-                    rating = self._normalize_rating(raw_value.get("rating"))
+        with self._douban_store_lock:
+            handle = self._get_db_handle()
+            legacy_raw = self.get_data(self._DOUBAN_RATING_STORE_KEY)
+            if handle is not None:
+                has_legacy = isinstance(legacy_raw, dict) and bool(legacy_raw)
+                with handle.session() as session:
                     try:
-                        updated_at = int(raw_value.get("updated_at") or 0)
-                    except (TypeError, ValueError):
-                        updated_at = 0
-                    source = str(raw_value.get("source") or "")
-                else:
-                    rating = self._normalize_rating(raw_value)
-                if rating is None:
-                    continue
-                store[douban_id] = {
-                    "rating": rating,
-                    "updated_at": updated_at,
-                    "source": source,
-                }
-        self._douban_rating_store = store
-        self._trim_douban_rating_store()
+                        if has_legacy:
+                            existing_map = {
+                                row.douban_id: row
+                                for row in session.execute(select(DoubanRatingRecord)).scalars().all()
+                            }
+                            for raw_id, raw_value in legacy_raw.items():
+                                douban_id = str(raw_id or "").strip()
+                                if not douban_id:
+                                    continue
+                                rating = None
+                                updated_at = 0
+                                source = ""
+                                if isinstance(raw_value, dict):
+                                    rating = self._normalize_rating(raw_value.get("rating"))
+                                    try:
+                                        updated_at = int(raw_value.get("updated_at") or 0)
+                                    except (TypeError, ValueError):
+                                        updated_at = 0
+                                    source = str(raw_value.get("source") or "")
+                                else:
+                                    rating = self._normalize_rating(raw_value)
+                                if rating is None:
+                                    continue
+                                existing = existing_map.get(douban_id)
+                                if existing is None:
+                                    rec = DoubanRatingRecord(
+                                        douban_id=douban_id[:64],
+                                        rating=float(rating),
+                                        source=source[:128],
+                                        updated_at=updated_at,
+                                    )
+                                    session.add(rec)
+                                    existing_map[douban_id[:64]] = rec
+                                elif updated_at > int(existing.updated_at or 0):
+                                    existing.rating = float(rating)
+                                    existing.source = source[:128]
+                                    existing.updated_at = updated_at
+                            session.flush()
+                        rows = session.execute(
+                            select(DoubanRatingRecord).order_by(DoubanRatingRecord.updated_at.desc())
+                        ).scalars().all()
+                        if len(rows) > self._DOUBAN_RATING_STORE_LIMIT:
+                            evict_ids = [r.douban_id for r in rows[self._DOUBAN_RATING_STORE_LIMIT:]]
+                            session.execute(
+                                delete(DoubanRatingRecord).where(DoubanRatingRecord.douban_id.in_(evict_ids))
+                            )
+                            rows = rows[: self._DOUBAN_RATING_STORE_LIMIT]
+                            session.commit()
+                        elif has_legacy:
+                            session.commit()
+                        self._douban_rating_store = {
+                            row.douban_id: {
+                                "rating": self._normalize_rating(row.rating),
+                                "updated_at": int(row.updated_at or 0),
+                                "source": str(row.source or ""),
+                            }
+                            for row in rows
+                            if self._normalize_rating(row.rating) is not None
+                        }
+                    except Exception:
+                        session.rollback()
+                        raise
+                if has_legacy:
+                    self._clear_legacy_data_key(self._DOUBAN_RATING_STORE_KEY)
+                return
+
+            data = legacy_raw or {}
+            store: Dict[str, Dict[str, Any]] = {}
+            if isinstance(data, dict):
+                for raw_id, raw_value in data.items():
+                    douban_id = str(raw_id or "").strip()
+                    if not douban_id:
+                        continue
+                    rating = None
+                    updated_at = 0
+                    source = ""
+                    if isinstance(raw_value, dict):
+                        rating = self._normalize_rating(raw_value.get("rating"))
+                        try:
+                            updated_at = int(raw_value.get("updated_at") or 0)
+                        except (TypeError, ValueError):
+                            updated_at = 0
+                        source = str(raw_value.get("source") or "")
+                    else:
+                        rating = self._normalize_rating(raw_value)
+                    if rating is None:
+                        continue
+                    store[douban_id] = {
+                        "rating": rating,
+                        "updated_at": updated_at,
+                        "source": source,
+                    }
+            self._douban_rating_store = store
+            self._trim_douban_rating_store()
 
     def _load_douban_web_quota_state(self):
         data = self.get_data(self._DOUBAN_WEB_QUOTA_KEY) or {}
@@ -2950,21 +3113,76 @@ class MultiRatingsRecommend(_PluginBase):
         self._sync_douban_web_quota_date()
 
     def _load_douban_web_miss_state(self):
-        data = self.get_data(self._DOUBAN_WEB_MISS_STATE_KEY) or {}
-        state: Dict[str, int] = {}
-        if isinstance(data, dict):
-            for raw_id, raw_ts in data.items():
-                douban_id = str(raw_id or "").strip()
-                if not douban_id:
-                    continue
-                try:
-                    ts = int(raw_ts or 0)
-                except (TypeError, ValueError):
-                    ts = 0
-                if ts > 0:
-                    state[douban_id] = ts
-        self._douban_web_miss_state = state
-        self._trim_douban_web_miss_state()
+        with self._douban_store_lock:
+            handle = self._get_db_handle()
+            legacy_raw = self.get_data(self._DOUBAN_WEB_MISS_STATE_KEY)
+            now = int(time.time())
+            threshold = max(now - self._DOUBAN_WEB_MISS_COOLDOWN_SECONDS, 0)
+            if handle is not None:
+                has_legacy = isinstance(legacy_raw, dict) and bool(legacy_raw)
+                with handle.session() as session:
+                    try:
+                        session.execute(
+                            delete(DoubanWebMissRecord).where(DoubanWebMissRecord.missed_at < threshold)
+                        )
+                        if has_legacy:
+                            existing_map = {
+                                row.douban_id: row
+                                for row in session.execute(select(DoubanWebMissRecord)).scalars().all()
+                            }
+                            for raw_id, raw_ts in legacy_raw.items():
+                                douban_id = str(raw_id or "").strip()
+                                if not douban_id:
+                                    continue
+                                try:
+                                    ts = int(raw_ts or 0)
+                                except (TypeError, ValueError):
+                                    ts = 0
+                                if ts < threshold or ts <= 0:
+                                    continue
+                                existing = existing_map.get(douban_id[:64])
+                                if existing is None:
+                                    rec = DoubanWebMissRecord(douban_id=douban_id[:64], missed_at=ts)
+                                    session.add(rec)
+                                    existing_map[douban_id[:64]] = rec
+                                elif ts > int(existing.missed_at or 0):
+                                    existing.missed_at = ts
+                            session.flush()
+                        rows = session.execute(
+                            select(DoubanWebMissRecord).order_by(DoubanWebMissRecord.missed_at.desc())
+                        ).scalars().all()
+                        if len(rows) > self._DOUBAN_WEB_MISS_STORE_LIMIT:
+                            evict_ids = [r.douban_id for r in rows[self._DOUBAN_WEB_MISS_STORE_LIMIT:]]
+                            session.execute(
+                                delete(DoubanWebMissRecord).where(DoubanWebMissRecord.douban_id.in_(evict_ids))
+                            )
+                            rows = rows[: self._DOUBAN_WEB_MISS_STORE_LIMIT]
+                        session.commit()
+                        self._douban_web_miss_state = {
+                            row.douban_id: int(row.missed_at or 0) for row in rows
+                        }
+                    except Exception:
+                        session.rollback()
+                        raise
+                if has_legacy:
+                    self._clear_legacy_data_key(self._DOUBAN_WEB_MISS_STATE_KEY)
+                return
+
+            data = legacy_raw or {}
+            state: Dict[str, int] = {}
+            if isinstance(data, dict):
+                for raw_id, raw_ts in data.items():
+                    douban_id = str(raw_id or "").strip()
+                    if not douban_id:
+                        continue
+                    try:
+                        ts = int(raw_ts or 0)
+                    except (TypeError, ValueError):
+                        ts = 0
+                    if ts > 0:
+                        state[douban_id] = ts
+            self._douban_web_miss_state = state
+            self._trim_douban_web_miss_state()
 
     def _save_douban_web_quota_state(self):
         self.save_data(
@@ -3002,74 +3220,185 @@ class MultiRatingsRecommend(_PluginBase):
             self._save_douban_web_quota_state()
             return True
 
-    def _trim_douban_rating_store(self):
-        if len(self._douban_rating_store) <= self._DOUBAN_RATING_STORE_LIMIT:
-            return
-        ordered_items = sorted(
-            self._douban_rating_store.items(),
-            key=lambda item: int(item[1].get("updated_at") or 0),
-            reverse=True,
-        )
-        self._douban_rating_store = dict(ordered_items[: self._DOUBAN_RATING_STORE_LIMIT])
+    def _trim_douban_rating_store(self) -> List[str]:
+        with self._douban_store_lock:
+            if len(self._douban_rating_store) <= self._DOUBAN_RATING_STORE_LIMIT:
+                return []
+            ordered_items = sorted(
+                self._douban_rating_store.items(),
+                key=lambda item: int(item[1].get("updated_at") or 0),
+                reverse=True,
+            )
+            kept = ordered_items[: self._DOUBAN_RATING_STORE_LIMIT]
+            evicted = [k for k, _ in ordered_items[self._DOUBAN_RATING_STORE_LIMIT:]]
+            self._douban_rating_store = dict(kept)
+            return evicted
 
-    def _trim_douban_web_miss_state(self):
-        if not self._douban_web_miss_state:
-            return
-        now = int(time.time())
-        threshold = max(now - self._DOUBAN_WEB_MISS_COOLDOWN_SECONDS, 0)
-        active = {
-            key: ts for key, ts in self._douban_web_miss_state.items()
-            if int(ts or 0) >= threshold
-        }
-        if len(active) > self._DOUBAN_WEB_MISS_STORE_LIMIT:
-            ordered_items = sorted(active.items(), key=lambda item: int(item[1] or 0), reverse=True)
-            active = dict(ordered_items[: self._DOUBAN_WEB_MISS_STORE_LIMIT])
-        self._douban_web_miss_state = active
+    def _trim_douban_web_miss_state(self) -> List[str]:
+        with self._douban_store_lock:
+            if not self._douban_web_miss_state:
+                return []
+            now = int(time.time())
+            threshold = max(now - self._DOUBAN_WEB_MISS_COOLDOWN_SECONDS, 0)
+            active = {
+                key: ts for key, ts in self._douban_web_miss_state.items()
+                if int(ts or 0) >= threshold
+            }
+            if len(active) > self._DOUBAN_WEB_MISS_STORE_LIMIT:
+                ordered_items = sorted(active.items(), key=lambda item: int(item[1] or 0), reverse=True)
+                active = dict(ordered_items[: self._DOUBAN_WEB_MISS_STORE_LIMIT])
+            evicted = [k for k in self._douban_web_miss_state if k not in active]
+            self._douban_web_miss_state = active
+            return evicted
 
     def _is_recent_douban_web_miss(self, douban_id: str) -> bool:
-        ts = int(self._douban_web_miss_state.get(str(douban_id or "").strip()) or 0)
+        with self._douban_store_lock:
+            ts = int(self._douban_web_miss_state.get(str(douban_id or "").strip()) or 0)
         if ts <= 0:
             return False
         return (int(time.time()) - ts) < self._DOUBAN_WEB_MISS_COOLDOWN_SECONDS
 
     def _mark_douban_web_miss(self, douban_id: str):
-        key = str(douban_id or "").strip()
+        key = str(douban_id or "").strip()[:64]
         if not key:
             return
-        self._douban_web_miss_state[key] = int(time.time())
-        self._trim_douban_web_miss_state()
-        self._save_douban_web_miss_state()
+        with self._douban_store_lock:
+            now_ts = int(time.time())
+            self._douban_web_miss_state[key] = now_ts
+            evicted = self._trim_douban_web_miss_state()
+            handle = self._get_db_handle()
+            if handle is None:
+                self._save_douban_web_miss_state()
+                return
+            threshold = max(now_ts - self._DOUBAN_WEB_MISS_COOLDOWN_SECONDS, 0)
+            with handle.session() as session:
+                try:
+                    existing = session.get(DoubanWebMissRecord, key)
+                    if existing is not None:
+                        existing.missed_at = now_ts
+                    else:
+                        session.add(DoubanWebMissRecord(douban_id=key, missed_at=now_ts))
+                    if evicted:
+                        session.execute(
+                            delete(DoubanWebMissRecord).where(DoubanWebMissRecord.douban_id.in_(evicted))
+                        )
+                    session.execute(
+                        delete(DoubanWebMissRecord).where(DoubanWebMissRecord.missed_at < threshold)
+                    )
+                    session.commit()
+                except Exception:
+                    session.rollback()
+                    raise
 
     def _clear_douban_web_miss(self, douban_id: str):
-        key = str(douban_id or "").strip()
+        key = str(douban_id or "").strip()[:64]
         if not key:
             return
-        if key in self._douban_web_miss_state:
-            self._douban_web_miss_state.pop(key, None)
-            self._save_douban_web_miss_state()
+        with self._douban_store_lock:
+            existed = self._douban_web_miss_state.pop(key, None) is not None
+            handle = self._get_db_handle()
+            if handle is None:
+                if existed:
+                    self._save_douban_web_miss_state()
+                return
+            with handle.session() as session:
+                try:
+                    session.execute(
+                        delete(DoubanWebMissRecord).where(DoubanWebMissRecord.douban_id == key)
+                    )
+                    session.commit()
+                except Exception:
+                    session.rollback()
+                    raise
 
     def _save_douban_rating_store(self):
-        if not self._douban_rating_store:
-            self.del_data(self._DOUBAN_RATING_STORE_KEY)
-            return
-        self.save_data(self._DOUBAN_RATING_STORE_KEY, self._douban_rating_store)
+        with self._douban_store_lock:
+            handle = self._get_db_handle()
+            if handle is None:
+                if not self._douban_rating_store:
+                    self.del_data(self._DOUBAN_RATING_STORE_KEY)
+                    return
+                self.save_data(self._DOUBAN_RATING_STORE_KEY, self._douban_rating_store)
+                return
+            with handle.session() as session:
+                try:
+                    existing = {
+                        r.douban_id: r
+                        for r in session.execute(select(DoubanRatingRecord)).scalars().all()
+                    }
+                    for old_id in list(existing.keys()):
+                        if old_id not in self._douban_rating_store:
+                            session.delete(existing[old_id])
+                    for did, rec in self._douban_rating_store.items():
+                        rating = self._normalize_rating(rec.get("rating"))
+                        if rating is None:
+                            continue
+                        updated_at = int(rec.get("updated_at") or 0)
+                        source = str(rec.get("source") or "")[:128]
+                        if did in existing:
+                            cur = existing[did]
+                            cur.rating = float(rating)
+                            cur.source = source
+                            cur.updated_at = updated_at
+                        else:
+                            session.add(
+                                DoubanRatingRecord(
+                                    douban_id=did[:64],
+                                    rating=float(rating),
+                                    source=source,
+                                    updated_at=updated_at,
+                                )
+                            )
+                    session.commit()
+                except Exception:
+                    session.rollback()
+                    raise
 
     def _remember_douban_rating(self, douban_id: str, rating: Any, source: str = ""):
         normalized_rating = self._normalize_rating(rating)
-        douban_id = str(douban_id or "").strip()
+        douban_id = str(douban_id or "").strip()[:64]
         if not douban_id or normalized_rating is None:
             return
-        old_value = self._douban_rating_store.get(douban_id)
-        source_text = str(source or "").strip()
-        if old_value and old_value.get("rating") == normalized_rating and old_value.get("source") == source_text:
-            return
-        self._douban_rating_store[douban_id] = {
-            "rating": normalized_rating,
-            "updated_at": int(time.time()),
-            "source": source_text,
-        }
-        self._trim_douban_rating_store()
-        self._save_douban_rating_store()
+        source_text = str(source or "").strip()[:128]
+        with self._douban_store_lock:
+            old_value = self._douban_rating_store.get(douban_id)
+            if old_value and old_value.get("rating") == normalized_rating and old_value.get("source") == source_text:
+                return
+            now_ts = int(time.time())
+            self._douban_rating_store[douban_id] = {
+                "rating": normalized_rating,
+                "updated_at": now_ts,
+                "source": source_text,
+            }
+            evicted = self._trim_douban_rating_store()
+            handle = self._get_db_handle()
+            if handle is None:
+                self._save_douban_rating_store()
+                return
+            with handle.session() as session:
+                try:
+                    existing = session.get(DoubanRatingRecord, douban_id)
+                    if existing is not None:
+                        existing.rating = float(normalized_rating)
+                        existing.source = source_text
+                        existing.updated_at = now_ts
+                    else:
+                        session.add(
+                            DoubanRatingRecord(
+                                douban_id=douban_id,
+                                rating=float(normalized_rating),
+                                source=source_text,
+                                updated_at=now_ts,
+                            )
+                        )
+                    if evicted:
+                        session.execute(
+                            delete(DoubanRatingRecord).where(DoubanRatingRecord.douban_id.in_(evicted))
+                        )
+                    session.commit()
+                except Exception:
+                    session.rollback()
+                    raise
 
     def _remember_douban_rating_from_info(self, info: Optional[dict]):
         if not info:
@@ -3108,8 +3437,10 @@ class MultiRatingsRecommend(_PluginBase):
         douban_id = str(douban_id or "").strip()
         if not douban_id:
             return None
-        record = self._douban_rating_store.get(douban_id)
-        if not isinstance(record, dict):
+        with self._douban_store_lock:
+            record = self._douban_rating_store.get(douban_id)
+            record = dict(record) if isinstance(record, dict) else None
+        if not record:
             return None
         rating = self._normalize_rating(record.get("rating"))
         if rating is None:
@@ -3150,6 +3481,8 @@ class MultiRatingsRecommend(_PluginBase):
     def _get_imdb_status_payload(self) -> Dict[str, Any]:
         self._sync_douban_web_quota_date()
         built_at = self._imdb_dataset_meta.get("built_at")
+        with self._douban_store_lock:
+            douban_store_size = len(self._douban_rating_store)
         return {
             "enabled": self._enabled,
             "imdb_enabled": self._enable_imdb,
@@ -3159,7 +3492,7 @@ class MultiRatingsRecommend(_PluginBase):
             "douban_blocked": self._douban_blocked_until > time.time(),
             "douban_blocked_until": int(self._douban_blocked_until) if self._douban_blocked_until else 0,
             "douban_block_reason": self._douban_block_reason,
-            "douban_rating_store_size": len(self._douban_rating_store),
+            "douban_rating_store_size": douban_store_size,
             "douban_web_fallback_enabled": self._enable_douban_web_fallback,
             "douban_web_fallback_detail_only": self._douban_web_fallback_detail_only,
             "douban_web_daily_limit": self._douban_web_daily_limit,

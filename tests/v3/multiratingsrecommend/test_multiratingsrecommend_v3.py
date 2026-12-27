@@ -291,11 +291,11 @@ def test_metadata_version_and_icon_sync(monkeypatch: pytest.MonkeyPatch, tmp_pat
         pkg_v3 = json.loads((REPO_ROOT / "package.v3.json").read_text(encoding="utf-8"))["MultiRatingsRecommend"]
         pkg_v2 = json.loads((REPO_ROOT / "package.v2.json").read_text(encoding="utf-8"))["MultiRatingsRecommend"]
 
-        assert plugin.plugin_version == "3.1.1"
+        assert plugin.plugin_version == "3.2.0"
         assert plugin.plugin_icon == pkg_v3["icon"] == "Moviepilot_A.png"
         assert pkg_v3["version"] == plugin.plugin_version
         assert pkg_v3["system_version"] == ">=3.0.0"
-        assert list(pkg_v3["history"].keys())[:3] == ["v3.1.1", "v3.1.0", "v3.0.0"]
+        assert list(pkg_v3["history"].keys())[:4] == ["v3.2.0", "v3.1.1", "v3.1.0", "v3.0.0"]
         assert pkg_v2.get("v3") is False
         assert plugin._workflow_auto_filter_enable is False
     finally:
@@ -656,3 +656,112 @@ def test_shared_async_runner_stop_error_paths(monkeypatch: pytest.MonkeyPatch, t
         assert thread2 is None or not thread2.is_alive()
     finally:
         plugin.close()
+
+
+def test_dashboard_widgets_and_agent_tools(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import time as _time
+    from typing import ClassVar
+    from pydantic import BaseModel
+
+    secret_omdb_key = "secret-omdb-key-123"
+    _mod, plugin, _state = _load_plugin(
+        monkeypatch,
+        config={"omdb_api_key": secret_omdb_key, "enable_imdb": True},
+        tmp_path=tmp_path,
+    )
+    try:
+        plugin._imdb_blocked_until = _time.time() + 600
+        plugin._imdb_block_reason = "rate limited"
+
+        # Dashboard
+        assert plugin.get_dashboard_meta() == [{"key": "overview", "name": "全平台低分保护状态"}]
+        assert plugin.get_dashboard(key="unknown", user_agent="TestUA") is None
+        dash = plugin.get_dashboard(key="overview", user_agent="TestUA")
+        assert dash is not None and len(dash) == 3
+        cols, attrs, elements = dash
+        assert cols["cols"] == 12 and attrs["refresh"] == 60
+        assert isinstance(elements, list) and elements
+        assert secret_omdb_key not in json.dumps(dash, ensure_ascii=False)
+
+        # Desktop widgets
+        widgets = plugin.get_widgets()
+        assert len(widgets) == 1 and widgets[0]["key"] == "overview"
+        assert plugin.get_widget_data("unknown") is None
+        wdata = plugin.get_widget_data("overview")
+        assert wdata is not None
+        allowed_tones = {"default", "primary", "secondary", "muted", "accent", "success", "warning", "danger"}
+        assert len(wdata["metrics"]) <= 8
+        for m in wdata["metrics"]:
+            assert m["value"]
+            assert m["tone"] in allowed_tones
+        assert len(wdata["items"]) <= 6
+        assert secret_omdb_key not in json.dumps(wdata, ensure_ascii=False)
+
+        # Missing app.agent.tools.base returns [] gracefully
+        monkeypatch.delitem(sys.modules, "app.agent.tools.base", raising=False)
+        assert plugin.get_agent_tools() == []
+
+        # Stubbed MoviePilotTool (Pydantic v2 BaseModel)
+        agent_pkg = types.ModuleType("app.agent")
+        agent_pkg.__path__ = []
+        tools_pkg = types.ModuleType("app.agent.tools")
+        tools_pkg.__path__ = []
+        base_mod = types.ModuleType("app.agent.tools.base")
+
+        class _FakeMoviePilotTool(BaseModel):
+            name: str = ""
+            description: str = ""
+            tags: list[str] = []
+            require_admin: bool = False
+            args_schema: Any = None
+            required_channel_scopes: ClassVar[tuple[str, ...]] = ()
+
+            def __init__(self, session_id: str, user_id: str, **kwargs: Any) -> None:
+                super().__init__(**kwargs)
+
+            @staticmethod
+            async def run_blocking(_bucket: str, func: Any, *args: Any, **kwargs: Any) -> Any:
+                return func(*args, **kwargs)
+
+        base_mod.MoviePilotTool = _FakeMoviePilotTool
+        monkeypatch.setitem(sys.modules, "app.agent", agent_pkg)
+        monkeypatch.setitem(sys.modules, "app.agent.tools", tools_pkg)
+        monkeypatch.setitem(sys.modules, "app.agent.tools.base", base_mod)
+
+        tool_classes = plugin.get_agent_tools()
+        assert len(tool_classes) == 3
+        tools = [cls(session_id="s1", user_id="u1") for cls in tool_classes]
+        by_name = {t.name: t for t in tools}
+        assert set(by_name.keys()) == {
+            "multi_ratings_status",
+            "multi_ratings_rebuild_imdb",
+            "multi_ratings_unblock_omdb",
+        }
+        for t in tools:
+            assert issubclass(type(t), _FakeMoviePilotTool)
+            assert t.require_admin is True
+            assert t.required_channel_scopes == ()
+
+        status_out = asyncio.run(by_name["multi_ratings_status"].run(include_diagnostics=True))
+        status_json = json.loads(status_out)
+        assert status_json["success"] is True
+        assert status_json["data"]["omdb_blocked"] is True
+        assert "diagnostics" in status_json["data"]
+        assert secret_omdb_key not in status_out
+
+        rebuild_out = json.loads(asyncio.run(by_name["multi_ratings_rebuild_imdb"].run()))
+        assert "success" in rebuild_out and "data" in rebuild_out
+
+        unblock_out = json.loads(asyncio.run(by_name["multi_ratings_unblock_omdb"].run()))
+        assert unblock_out["success"] is True
+        assert plugin._imdb_blocked_until == 0
+
+        # Disabled plugin cleanly returns failure JSON without raising
+        plugin._enabled = False
+        disabled_out = json.loads(asyncio.run(by_name["multi_ratings_status"].run()))
+        assert disabled_out["success"] is False
+    finally:
+        plugin.close()
+        assert plugin._agent_tool_classes is None

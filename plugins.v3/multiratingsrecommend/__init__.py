@@ -9,6 +9,7 @@ import re
 import sqlite3
 import sys
 import time
+import weakref
 from collections import deque
 from concurrent.futures import Future as ConcurrentFuture
 from contextvars import ContextVar
@@ -16,10 +17,11 @@ from datetime import date, datetime
 from itertools import islice
 from pathlib import Path
 from threading import Lock, Thread
-from typing import Any, Awaitable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Awaitable, ClassVar, Dict, List, Optional, Sequence, Tuple, Type
 from urllib.parse import quote_plus
 
 from fastapi.concurrency import run_in_threadpool
+from pydantic import BaseModel, Field
 
 from app.chain.media import MediaChain
 from app.chain.recommend import RecommendChain
@@ -241,15 +243,24 @@ def _install_fetch_medias_marker() -> None:
         _FETCH_MEDIAS_WRAPPED = True
 
 
+class _MultiRatingsStatusInput(BaseModel):
+    include_diagnostics: bool = Field(default=False, description="是否附带近期评分诊断摘要")
+
+
+class _MultiRatingsEmptyInput(BaseModel):
+    pass
+
+
 class MultiRatingsRecommend(_PluginBase):
     plugin_name = "全平台低分保护"
     plugin_desc = "统一接管推荐、搜索、识别结果评分，主评分取 豆瓣 / TMDB 的低分，缺失时依次回退 IMDb、Bangumi。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "3.1.1"
+    plugin_version = "3.2.0"
     plugin_author = "jun9100"
     author_url = "https://github.com/jun9100"
     plugin_config_prefix = "multiratingsrecommend_"
     plugin_order = 70
+    _agent_tool_classes: Optional[Tuple[Any, List[Type[Any]]]] = None
 
     _SYNC_MEDIA_ITEM_METHODS = (
         "recognize_media",
@@ -1059,7 +1070,309 @@ class MultiRatingsRecommend(_PluginBase):
             },
         )
 
+    def get_dashboard_meta(self) -> List[Dict[str, str]]:
+        return [{"key": "overview", "name": "全平台低分保护状态"}]
+
+    def get_dashboard(
+        self,
+        key: str = "",
+        user_agent: Optional[str] = None,
+        **kwargs: Any,
+    ) -> Optional[Tuple[Dict[str, Any], Dict[str, Any], List[dict]]]:
+        del user_agent, kwargs
+        if key not in ("", "overview"):
+            return None
+        st = self._get_imdb_status_payload()
+        cols = {"cols": 12, "md": 6}
+        attrs = {
+            "title": "全平台低分保护",
+            "subtitle": "评分源、熔断配额与缓存状态",
+            "refresh": 60,
+            "border": True,
+        }
+        douban_blocked = bool(st.get("douban_blocked"))
+        omdb_blocked = bool(st.get("omdb_blocked"))
+        quota_text = (
+            f"{st.get('douban_web_quota_used', 0)}/{st.get('douban_web_daily_limit') or '∞'}"
+            if st.get("douban_web_fallback_enabled")
+            else "关闭"
+        )
+        elements: List[dict] = [
+            {
+                "component": "VRow",
+                "props": {"dense": True},
+                "content": [
+                    {
+                        "component": "VCol",
+                        "props": {"cols": 6, "sm": 3},
+                        "content": [
+                            {"component": "div", "props": {"class": "text-caption text-medium-emphasis"}, "text": "IMDb 索引"},
+                            {"component": "div", "props": {"class": "text-h6"}, "text": str(st.get("dataset_record_count", 0))},
+                        ],
+                    },
+                    {
+                        "component": "VCol",
+                        "props": {"cols": 6, "sm": 3},
+                        "content": [
+                            {"component": "div", "props": {"class": "text-caption text-medium-emphasis"}, "text": "列表缓存"},
+                            {"component": "div", "props": {"class": "text-h6 text-primary"}, "text": f"{st.get('list_cache_entries', 0)} 条"},
+                        ],
+                    },
+                    {
+                        "component": "VCol",
+                        "props": {"cols": 6, "sm": 3},
+                        "content": [
+                            {"component": "div", "props": {"class": "text-caption text-medium-emphasis"}, "text": "豆瓣配额"},
+                            {
+                                "component": "div",
+                                "props": {"class": f"text-h6 {'text-error' if douban_blocked else ''}"},
+                                "text": "熔断中" if douban_blocked else quota_text,
+                            },
+                        ],
+                    },
+                    {
+                        "component": "VCol",
+                        "props": {"cols": 6, "sm": 3},
+                        "content": [
+                            {"component": "div", "props": {"class": "text-caption text-medium-emphasis"}, "text": "OMDb"},
+                            {
+                                "component": "div",
+                                "props": {"class": f"text-h6 {'text-error' if omdb_blocked else 'text-success'}"},
+                                "text": "熔断中" if omdb_blocked else "正常",
+                            },
+                        ],
+                    },
+                ],
+            },
+            {
+                "component": "VAlert",
+                "props": {"type": "warning" if (douban_blocked or omdb_blocked) else "info", "variant": "tonal", "density": "compact", "class": "mt-2"},
+                "text": (
+                    f"IMDb 数据集：{st.get('dataset_status') or '-'} · "
+                    f"豆瓣本地库：{st.get('douban_rating_store_size', 0)} 条 · "
+                    f"缓存 TTL：{st.get('list_cache_ttl_seconds', 0)}s"
+                ),
+            },
+        ]
+        return cols, attrs, elements
+
+    def get_widgets(self) -> List[Dict[str, Any]]:
+        return [
+            {
+                "key": "overview",
+                "name": "评分保护状态",
+                "description": "展示 IMDb 索引、豆瓣/OMDb 熔断配额与推荐列表缓存状态",
+                "kind": "metrics",
+                "refresh": 60,
+            }
+        ]
+
+    def get_widget_data(self, key: str = "") -> Optional[Dict[str, Any]]:
+        if key not in ("", "overview"):
+            return None
+        st = self._get_imdb_status_payload()
+        douban_blocked = bool(st.get("douban_blocked"))
+        omdb_blocked = bool(st.get("omdb_blocked"))
+        quota_text = (
+            f"{st.get('douban_web_quota_used', 0)}/{st.get('douban_web_daily_limit') or '∞'}"
+            if st.get("douban_web_fallback_enabled")
+            else "关闭"
+        )
+        record_count = int(st.get("dataset_record_count") or 0)
+        cache_enabled = bool(st.get("list_cache_enabled"))
+        imdb_tone = (
+            "warning" if st.get("dataset_building")
+            else ("success" if record_count > 0 else "muted")
+        )
+        douban_tone = (
+            "danger" if douban_blocked
+            else ("success" if st.get("douban_web_fallback_enabled") else "muted")
+        )
+        return {
+            "title": "全平台低分保护",
+            "subtitle": f"IMDb 来源：{st.get('imdb_source') or 'auto'}",
+            "kind": "metrics",
+            "metrics": [
+                {
+                    "id": "imdb_records",
+                    "label": "IMDb 索引",
+                    "value": str(record_count),
+                    "subValue": "构建中" if st.get("dataset_building") else None,
+                    "tone": imdb_tone,
+                },
+                {
+                    "id": "list_cache",
+                    "label": "列表缓存",
+                    "value": f"{int(st.get('list_cache_entries') or 0)} 条" if cache_enabled else "关闭",
+                    "subValue": f"TTL {int(st.get('list_cache_ttl_seconds') or 0)}s" if cache_enabled else None,
+                    "tone": "primary" if cache_enabled else "muted",
+                },
+                {
+                    "id": "douban_quota",
+                    "label": "豆瓣配额",
+                    "value": "熔断中" if douban_blocked else quota_text,
+                    "tone": douban_tone,
+                },
+                {
+                    "id": "omdb_state",
+                    "label": "OMDb 状态",
+                    "value": "熔断中" if omdb_blocked else "正常",
+                    "tone": "danger" if omdb_blocked else "success",
+                },
+            ],
+            "items": [
+                {
+                    "id": "imdb-dataset",
+                    "title": "IMDb 数据集",
+                    "subtitle": str(st.get("dataset_status") or "-")[:160],
+                    "trailing": "构建中" if st.get("dataset_building") else "就绪" if record_count > 0 else "未索引",
+                },
+                {
+                    "id": "douban-store",
+                    "title": "豆瓣本地评分库",
+                    "subtitle": f"已缓存 {int(st.get('douban_rating_store_size') or 0)} 条评分",
+                    "trailing": "熔断" if douban_blocked else "正常",
+                },
+                {
+                    "id": "workflow-guard",
+                    "title": "工作流自动过滤",
+                    "subtitle": f"阈值 {self._workflow_auto_min_vote_count} 票 / {self._workflow_auto_min_days_since_release} 天",
+                    "trailing": "开启" if self._workflow_auto_filter_enable else "关闭",
+                },
+            ],
+            "message": "运行正常" if (st.get("enabled") and not douban_blocked and not omdb_blocked) else (
+                "存在熔断状态，请留意配额或手动解除" if (douban_blocked or omdb_blocked) else "插件未启用"
+            ),
+        }
+
+    def get_agent_tools(self) -> List[Type[Any]]:
+        try:
+            from app.agent.tools.base import MoviePilotTool
+        except Exception:
+            return []
+
+        cached = self._agent_tool_classes
+        if cached is not None and cached[0] is MoviePilotTool:
+            return list(cached[1])
+
+        plugin_ref = weakref.ref(self)
+
+        def _get_active_plugin() -> Optional["MultiRatingsRecommend"]:
+            inst = plugin_ref()
+            if inst is None or not inst.get_state():
+                return None
+            return inst
+
+        async def _call_blocking(tool_self: Any, func: Any, *args: Any, **kwargs: Any) -> Any:
+            runner = getattr(tool_self, "run_blocking", None)
+            if callable(runner):
+                return await runner("plugin", func, *args, **kwargs)
+            return await asyncio.to_thread(func, *args, **kwargs)
+
+        class MultiRatingsStatusTool(MoviePilotTool):
+            _plugin_ref: ClassVar[Optional[weakref.ReferenceType[Any]]] = plugin_ref
+            required_channel_scopes: ClassVar[tuple[str, ...]] = ()
+            name: str = Field(default="multi_ratings_status", description="查询多平台低分保护状态")
+            tags: list[str] = Field(default_factory=lambda: ["read", "plugin", "admin"])
+            description: str = Field(
+                default="只读查询 MultiRatingsRecommend 的 IMDb 数据集索引、豆瓣/OMDb 熔断配额与推荐列表缓存状态（不含密钥）。",
+                description="工具用途说明",
+            )
+            require_admin: bool = Field(default=True, description="仅管理员可调用")
+            args_schema: Type[BaseModel] = Field(default=_MultiRatingsStatusInput, description="输入参数")
+
+            def get_tool_message(self, **kwargs: object) -> Optional[str]:
+                del kwargs
+                return "查询多平台低分保护运行状态"
+
+            async def run(self, include_diagnostics: bool = False, **kwargs: object) -> str:
+                del kwargs
+                inst = _get_active_plugin()
+                if inst is None:
+                    return json.dumps({"success": False, "message": "插件未启用或已重载"}, ensure_ascii=False)
+                payload = await _call_blocking(self, inst._get_imdb_status_payload)
+                safe_payload = {
+                    k: v for k, v in payload.items()
+                    if "key" not in k.lower() and "token" not in k.lower() and "secret" not in k.lower()
+                }
+                if include_diagnostics:
+                    safe_payload["diagnostics"] = await _call_blocking(self, inst._diagnostic_summary_text)
+                return json.dumps({"success": True, "data": safe_payload}, ensure_ascii=False, default=str)
+
+        class MultiRatingsRebuildImdbTool(MoviePilotTool):
+            _plugin_ref: ClassVar[Optional[weakref.ReferenceType[Any]]] = plugin_ref
+            required_channel_scopes: ClassVar[tuple[str, ...]] = ()
+            name: str = Field(default="multi_ratings_rebuild_imdb", description="后台重建 IMDb 数据集索引")
+            tags: list[str] = Field(default_factory=lambda: ["write", "plugin", "admin"])
+            description: str = Field(
+                default="触发 MultiRatingsRecommend 在后台重建本地 IMDb title.ratings SQLite 索引。",
+                description="工具用途说明",
+            )
+            require_admin: bool = Field(default=True, description="仅管理员可调用")
+            args_schema: Type[BaseModel] = Field(default=_MultiRatingsEmptyInput, description="输入参数")
+
+            def get_tool_message(self, **kwargs: object) -> Optional[str]:
+                del kwargs
+                return "触发重建 IMDb 索引"
+
+            async def run(self, **kwargs: object) -> str:
+                del kwargs
+                inst = _get_active_plugin()
+                if inst is None:
+                    return json.dumps({"success": False, "message": "插件未启用或已重载"}, ensure_ascii=False)
+                resp = await _call_blocking(self, inst.api_imdb_rebuild)
+                return json.dumps(
+                    {
+                        "success": bool(getattr(resp, "success", False)),
+                        "message": str(getattr(resp, "message", "")),
+                        "data": getattr(resp, "data", None),
+                    },
+                    ensure_ascii=False,
+                    default=str,
+                )
+
+        class MultiRatingsUnblockOmdbTool(MoviePilotTool):
+            _plugin_ref: ClassVar[Optional[weakref.ReferenceType[Any]]] = plugin_ref
+            required_channel_scopes: ClassVar[tuple[str, ...]] = ()
+            name: str = Field(default="multi_ratings_unblock_omdb", description="解除 OMDb 熔断并清空 IMDb 内存缓存")
+            tags: list[str] = Field(default_factory=lambda: ["write", "plugin", "admin"])
+            description: str = Field(
+                default="手动清除 MultiRatingsRecommend 的 OMDb 限流熔断状态，并清空 IMDb 评分内存缓存。",
+                description="工具用途说明",
+            )
+            require_admin: bool = Field(default=True, description="仅管理员可调用")
+            args_schema: Type[BaseModel] = Field(default=_MultiRatingsEmptyInput, description="输入参数")
+
+            def get_tool_message(self, **kwargs: object) -> Optional[str]:
+                del kwargs
+                return "解除 OMDb 熔断状态"
+
+            async def run(self, **kwargs: object) -> str:
+                del kwargs
+                inst = _get_active_plugin()
+                if inst is None:
+                    return json.dumps({"success": False, "message": "插件未启用或已重载"}, ensure_ascii=False)
+                resp = await _call_blocking(self, inst.api_imdb_unblock)
+                return json.dumps(
+                    {
+                        "success": bool(getattr(resp, "success", False)),
+                        "message": str(getattr(resp, "message", "")),
+                        "data": getattr(resp, "data", None),
+                    },
+                    ensure_ascii=False,
+                    default=str,
+                )
+
+        classes: List[Type[Any]] = [
+            MultiRatingsStatusTool,
+            MultiRatingsRebuildImdbTool,
+            MultiRatingsUnblockOmdbTool,
+        ]
+        self._agent_tool_classes = (MoviePilotTool, classes)
+        return list(classes)
+
     def stop_service(self):
+        self._agent_tool_classes = None
         self._reset_runtime_cache()
         self._trigger_recommend_cache_clear(wait=True)
         self._shared_runner.stop()

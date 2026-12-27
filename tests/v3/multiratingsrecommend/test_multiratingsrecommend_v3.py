@@ -291,11 +291,11 @@ def test_metadata_version_and_icon_sync(monkeypatch: pytest.MonkeyPatch, tmp_pat
         pkg_v3 = json.loads((REPO_ROOT / "package.v3.json").read_text(encoding="utf-8"))["MultiRatingsRecommend"]
         pkg_v2 = json.loads((REPO_ROOT / "package.v2.json").read_text(encoding="utf-8"))["MultiRatingsRecommend"]
 
-        assert plugin.plugin_version == "3.1.1"
+        assert plugin.plugin_version == "3.2.0"
         assert plugin.plugin_icon == pkg_v3["icon"] == "Moviepilot_A.png"
         assert pkg_v3["version"] == plugin.plugin_version
         assert pkg_v3["system_version"] == ">=3.0.0"
-        assert list(pkg_v3["history"].keys())[:3] == ["v3.1.1", "v3.1.0", "v3.0.0"]
+        assert list(pkg_v3["history"].keys())[:4] == ["v3.2.0", "v3.1.1", "v3.1.0", "v3.0.0"]
         assert pkg_v2.get("v3") is False
         assert plugin._workflow_auto_filter_enable is False
     finally:
@@ -656,3 +656,220 @@ def test_shared_async_runner_stop_error_paths(monkeypatch: pytest.MonkeyPatch, t
         assert thread2 is None or not thread2.is_alive()
     finally:
         plugin.close()
+
+
+def test_dashboard_widgets_and_agent_tools(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import threading
+    import time as _time
+    from typing import ClassVar
+    from pydantic import BaseModel
+
+    secret_omdb_key = "secret-omdb-key-123"
+    fake_dataset_file = tmp_path / "title.ratings.tsv.gz"
+    fake_dataset_file.write_bytes(b"fake")
+    _mod, plugin, _state = _load_plugin(
+        monkeypatch,
+        config={
+            "omdb_api_key": secret_omdb_key,
+            "enable_imdb": True,
+        },
+        tmp_path=tmp_path,
+    )
+    plugin._imdb_ratings_path = str(fake_dataset_file)
+    try:
+        plugin._imdb_blocked_until = _time.time() + 600
+        plugin._imdb_block_reason = "rate limited"
+        plugin._douban_blocked_until = _time.time() + 600
+        plugin._external_douban_status = (
+            "最近错误：GET https://ext.example/api?apikey=leak123&token=tok456&id=42 failed"
+        )
+
+        # Dashboard (empty default key and explicit key)
+        assert plugin.get_dashboard_meta() == [{"key": "overview", "name": "全平台低分保护状态"}]
+        assert plugin.get_dashboard(key="unknown", user_agent="TestUA") is None
+        assert plugin.get_dashboard("") is not None
+        dash = plugin.get_dashboard(key="overview", user_agent="TestUA")
+        assert dash is not None and len(dash) == 3
+        cols, attrs, elements = dash
+        assert cols["cols"] == 12 and attrs["refresh"] == 60
+        assert isinstance(elements, list) and elements
+        assert secret_omdb_key not in json.dumps(dash, ensure_ascii=False)
+
+        # Desktop widgets (empty key, omitted subValue when inactive, blocked tones)
+        widgets = plugin.get_widgets()
+        assert len(widgets) == 1 and widgets[0]["key"] == "overview"
+        assert plugin.get_widget_data("unknown") is None
+        wdata = plugin.get_widget_data("")
+        assert wdata is not None
+        allowed_tones = {"default", "primary", "secondary", "muted", "accent", "success", "warning", "danger"}
+        assert len(wdata["metrics"]) <= 8
+        by_metric = {m["id"]: m for m in wdata["metrics"]}
+        assert "subValue" not in by_metric["imdb_records"]
+        assert by_metric["douban_quota"]["tone"] == "danger"
+        for m in wdata["metrics"]:
+            assert m["value"]
+            assert m["tone"] in allowed_tones
+        assert len(wdata["items"]) <= 6
+        assert secret_omdb_key not in json.dumps(wdata, ensure_ascii=False)
+
+        plugin._imdb_dataset_building = True
+        wdata_building = plugin.get_widget_data("overview")
+        assert wdata_building is not None
+        assert {m["id"]: m for m in wdata_building["metrics"]}["imdb_records"]["subValue"] == "构建中"
+        plugin._imdb_dataset_building = False
+
+        # Re-entrant quota date sync lock safety
+        plugin._sync_douban_web_quota_date()
+        assert isinstance(plugin._try_consume_douban_web_quota(), bool)
+
+        # Missing app.agent.tools.base returns [] gracefully
+        monkeypatch.delitem(sys.modules, "app.agent.tools.base", raising=False)
+        assert plugin.get_agent_tools() == []
+
+        # Stubbed MoviePilotTool (Pydantic v2 BaseModel)
+        agent_pkg = types.ModuleType("app.agent")
+        agent_pkg.__path__ = []
+        tools_pkg = types.ModuleType("app.agent.tools")
+        tools_pkg.__path__ = []
+        base_mod = types.ModuleType("app.agent.tools.base")
+
+        class _FakeMoviePilotTool(BaseModel):
+            name: str = ""
+            description: str = ""
+            tags: list[str] = []
+            require_admin: bool = False
+            args_schema: Any = None
+            required_channel_scopes: ClassVar[tuple[str, ...]] = ()
+
+            def __init__(self, session_id: str, user_id: str, **kwargs: Any) -> None:
+                super().__init__(**kwargs)
+
+            @staticmethod
+            async def run_blocking(_bucket: str, func: Any, *args: Any, **kwargs: Any) -> Any:
+                return func(*args, **kwargs)
+
+        base_mod.MoviePilotTool = _FakeMoviePilotTool
+        monkeypatch.setitem(sys.modules, "app.agent", agent_pkg)
+        monkeypatch.setitem(sys.modules, "app.agent.tools", tools_pkg)
+        monkeypatch.setitem(sys.modules, "app.agent.tools.base", base_mod)
+
+        tool_classes = plugin.get_agent_tools()
+        # Cache hit returns same class objects
+        tool_classes_cached = plugin.get_agent_tools()
+        assert all(a is b for a, b in zip(tool_classes, tool_classes_cached))
+        assert len(tool_classes) == 3
+        tools = [cls(session_id="s1", user_id="u1") for cls in tool_classes]
+        by_name = {t.name: t for t in tools}
+        assert set(by_name.keys()) == {
+            "multi_ratings_status",
+            "multi_ratings_rebuild_imdb",
+            "multi_ratings_unblock_omdb",
+        }
+        for t in tools:
+            assert issubclass(type(t), _FakeMoviePilotTool)
+            assert t.require_admin is True
+            assert t.required_channel_scopes == ()
+
+        # Default include_diagnostics=False omits diagnostics, redacts dataset_path & URL secrets
+        status_default = asyncio.run(by_name["multi_ratings_status"].run())
+        status_default_json = json.loads(status_default)
+        assert "diagnostics" not in status_default_json["data"]
+        assert "dataset_path" not in status_default_json["data"]
+        assert status_default_json["data"]["dataset_configured"] is True
+        assert "leak123" not in status_default and "tok456" not in status_default
+        assert "id=42" in status_default_json["data"]["external_douban_status"]
+
+        status_out = asyncio.run(by_name["multi_ratings_status"].run(include_diagnostics=True))
+        status_json = json.loads(status_out)
+        assert status_json["success"] is True
+        assert status_json["data"]["omdb_blocked"] is True
+        assert "diagnostics" in status_json["data"]
+        assert secret_omdb_key not in status_out
+
+        # Rebuild & unblock also redact dataset_path & URL secrets
+        with monkeypatch.context() as mp:
+            mp.setattr(plugin, "_ensure_imdb_dataset_index", lambda _p, force=False: tmp_path / "idx.sqlite3")
+            mp.setattr(plugin, "_refresh_imdb_dataset_status", lambda: None)
+            rebuild_raw = asyncio.run(by_name["multi_ratings_rebuild_imdb"].run())
+        rebuild_out = json.loads(rebuild_raw)
+        assert "success" in rebuild_out and "data" in rebuild_out
+        assert "dataset_path" not in rebuild_raw
+        assert "leak123" not in rebuild_raw and "tok456" not in rebuild_raw
+        if plugin._imdb_dataset_build_thread is not None:
+            plugin._imdb_dataset_build_thread.join(timeout=2.0)
+
+        unblock_raw = asyncio.run(by_name["multi_ratings_unblock_omdb"].run())
+        unblock_out = json.loads(unblock_raw)
+        assert unblock_out["success"] is True
+        assert plugin._imdb_blocked_until == 0
+        assert "dataset_path" not in unblock_raw
+        assert "leak123" not in unblock_raw and "tok456" not in unblock_raw
+
+        # Concurrent _schedule_imdb_dataset_index_build(force=True) launches at most 1 build
+        started_event = threading.Event()
+        release_event = threading.Event()
+        build_count = 0
+        count_lock = threading.Lock()
+
+        def _blocking_build(_src, force=False):
+            nonlocal build_count
+            with count_lock:
+                build_count += 1
+            started_event.set()
+            release_event.wait(timeout=2.0)
+            return tmp_path / "idx.sqlite3"
+
+        with monkeypatch.context() as mp:
+            mp.setattr(plugin, "_ensure_imdb_dataset_index", _blocking_build)
+            mp.setattr(plugin, "_refresh_imdb_dataset_status", lambda: None)
+            results: list[bool] = []
+            res_lock = threading.Lock()
+
+            def _try_sched():
+                ok = plugin._schedule_imdb_dataset_index_build(force=True)
+                with res_lock:
+                    results.append(ok)
+
+            threads = [threading.Thread(target=_try_sched) for _ in range(5)]
+            for th in threads:
+                th.start()
+            started_event.wait(timeout=2.0)
+            for th in threads:
+                th.join(timeout=2.0)
+            release_event.set()
+            if plugin._imdb_dataset_build_thread is not None:
+                plugin._imdb_dataset_build_thread.join(timeout=2.0)
+        assert results.count(True) == 1
+        assert build_count == 1
+
+        # Disabled plugin cleanly returns failure JSON on all 3 tools
+        plugin._enabled = False
+        for tname in ("multi_ratings_status", "multi_ratings_rebuild_imdb", "multi_ratings_unblock_omdb"):
+            assert json.loads(asyncio.run(by_name[tname].run()))["success"] is False
+        plugin._enabled = True
+
+        # Cache invalidation on MoviePilotTool class identity change + asyncio.to_thread fallback
+        class _AltMoviePilotTool(BaseModel):
+            name: str = ""
+            description: str = ""
+            tags: list[str] = []
+            require_admin: bool = False
+            args_schema: Any = None
+            required_channel_scopes: ClassVar[tuple[str, ...]] = ()
+
+            def __init__(self, session_id: str, user_id: str, **kwargs: Any) -> None:
+                super().__init__(**kwargs)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(base_mod, "MoviePilotTool", _AltMoviePilotTool)
+            alt_classes = plugin.get_agent_tools()
+            assert alt_classes[0] is not tool_classes[0]
+            assert issubclass(alt_classes[0], _AltMoviePilotTool)
+            alt_status = alt_classes[0](session_id="s2", user_id="u2")
+            alt_out = json.loads(asyncio.run(alt_status.run()))
+            assert alt_out["success"] is True
+    finally:
+        plugin.close()
+        assert plugin._agent_tool_classes is None

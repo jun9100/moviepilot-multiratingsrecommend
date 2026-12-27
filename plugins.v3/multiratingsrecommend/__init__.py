@@ -278,13 +278,14 @@ class _MultiRatingsEmptyInput(BaseModel):
 
 class MultiRatingsRecommend(_PluginBase):
     plugin_name = "全平台低分保护"
-    plugin_desc = "统一接管推荐、搜索、识别结果评分，主评分取 豆瓣 / TMDB 的低分，缺失时依次回退 IMDb、Bangumi。"
+    plugin_desc = "统一接管 MoviePilot 的推荐、搜索、识别结果评分，主评分取 豆瓣 / TMDB 的低分，缺失时依次回退 IMDb、Bangumi。"
     plugin_icon = "Moviepilot_A.png"
     plugin_version = "3.3.1"
     plugin_author = "jun9100"
     author_url = "https://github.com/jun9100"
     plugin_config_prefix = "multiratingsrecommend_"
     plugin_order = 70
+    auth_level = 1
     _agent_tool_classes: Optional[Tuple[Any, List[Type[Any]]]] = None
 
     _SYNC_MEDIA_ITEM_METHODS = (

@@ -344,11 +344,11 @@ def test_metadata_version_and_icon_sync(monkeypatch: pytest.MonkeyPatch, tmp_pat
         pkg_v3 = json.loads((REPO_ROOT / "package.v3.json").read_text(encoding="utf-8"))["MultiRatingsRecommend"]
         pkg_v2 = json.loads((REPO_ROOT / "package.v2.json").read_text(encoding="utf-8"))["MultiRatingsRecommend"]
 
-        assert plugin.plugin_version == "3.3.0"
+        assert plugin.plugin_version == "3.3.1"
         assert plugin.plugin_icon == pkg_v3["icon"] == "Moviepilot_A.png"
         assert pkg_v3["version"] == plugin.plugin_version
         assert pkg_v3["system_version"] == ">=3.0.0"
-        assert list(pkg_v3["history"].keys())[:5] == ["v3.3.0", "v3.2.0", "v3.1.1", "v3.1.0", "v3.0.0"]
+        assert list(pkg_v3["history"].keys())[:5] == ["v3.3.1", "v3.3.0", "v3.2.0", "v3.1.1", "v3.1.0"]
         assert pkg_v2.get("v3") is False
         assert plugin._workflow_auto_filter_enable is False
     finally:
@@ -737,7 +737,15 @@ def test_dashboard_widgets_and_agent_tools(
         plugin._douban_blocked_until = _time.time() + 600
         plugin._external_douban_status = (
             "最近错误：GET HTTPS://user:pass@ext.example/api?APIKEY=leak1&id=42#token=fragsec&tab=1 "
-            "AND HTTP://ext.example/p#/view?secret=s2&ok=1 failed"
+            "AND HTTP://ext.example/p#/view?secret=s2&ok=1 "
+            "AND https://ext.example/cap#token=fragqsec?next=/home "
+            "AND https://ext.example/cap#/view?a=1?token=multiqsec "
+            "AND https://ext.example/app#https://fragdbu:fragdbp@db.example/mp "
+            "AND https://ext.example/enc?token%3Dencsec123 "
+            "AND https://user:pass@[bad?token=badsec "
+            "AND https://ext.example/go?redirect=https%3A%2F%2Fother.example%2F%3Fsecret%3Dnestedsec&ok=2 "
+            "AND postgresql://dbu:dbp@db.example/mp "
+            f"AND {'a://b?u=' * 250}x failed"
         )
 
         # Dashboard (empty default key and explicit key)
@@ -832,12 +840,15 @@ def test_dashboard_widgets_and_agent_tools(
         assert "diagnostics" not in status_default_json["data"]
         assert "dataset_path" not in status_default_json["data"]
         assert status_default_json["data"]["dataset_configured"] is True
-        for leaked in ("leak1", "fragsec", "user:pass", "secret=s2"):
+        for leaked in ("leak1", "fragsec", "user:pass", "secret=s2", "fragqsec", "multiqsec", "fragdbu:fragdbp", "encsec123", "badsec", "nestedsec", "dbu:dbp"):
             assert leaked not in status_default
         ext_status = status_default_json["data"]["external_douban_status"]
         assert "id=42" in ext_status
         assert "tab=1" in ext_status
         assert "ok=1" in ext_status
+        assert "a=1" in ext_status
+        assert "ok=2" in ext_status
+        assert "[REDACTED_URL]" in ext_status
 
         status_out = asyncio.run(by_name["multi_ratings_status"].run(include_diagnostics=True))
         status_json = json.loads(status_out)
@@ -856,7 +867,7 @@ def test_dashboard_widgets_and_agent_tools(
         rebuild_out = json.loads(rebuild_raw)
         assert "success" in rebuild_out and "data" in rebuild_out
         assert "dataset_path" not in rebuild_raw
-        for leaked in ("leak1", "fragsec", "user:pass", "secret=s2"):
+        for leaked in ("leak1", "fragsec", "user:pass", "secret=s2", "fragqsec", "multiqsec", "badsec", "nestedsec", "dbu:dbp"):
             assert leaked not in rebuild_raw
 
         # thread.start() failure must reset building/thread/status and record error
@@ -881,7 +892,7 @@ def test_dashboard_widgets_and_agent_tools(
         assert unblock_out["success"] is True
         assert plugin._imdb_blocked_until == 0
         assert "dataset_path" not in unblock_raw
-        for leaked in ("leak1", "fragsec", "user:pass", "secret=s2"):
+        for leaked in ("leak1", "fragsec", "user:pass", "secret=s2", "fragqsec", "multiqsec", "badsec", "nestedsec", "dbu:dbp"):
             assert leaked not in unblock_raw
 
         # Concurrent _schedule_imdb_dataset_index_build(force=True) launches at most 1 build
@@ -1057,3 +1068,128 @@ def test_plugin_database_models_and_legacy_migration(
             plugin_fb.close()
     finally:
         plugin.close()
+        assert plugin._db_ready_engine is None
+
+
+def test_plugin_database_hardening_edge_cases(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import time as _time
+    from sqlalchemy import BigInteger
+
+    _ensure_stub_host(monkeypatch, tmp_path=tmp_path)
+    mod = importlib.import_module("app.plugins.multiratingsrecommend")
+    assert isinstance(mod.DoubanRatingRecord.__table__.c.updated_at.type, BigInteger)
+    assert isinstance(mod.DoubanWebMissRecord.__table__.c.missed_at.type, BigInteger)
+
+    plugin = mod.MultiRatingsRecommend()
+    try:
+        now = int(_time.time())
+        plugin.init_plugin({
+            "enable": True,
+            "enable_douban": True,
+            "enable_imdb": False,
+            "prewarm_list_cache_on_startup": False,
+        })
+
+        # 1. Existing newer DB row preserved over older legacy row (distinct key, order-independent)
+        #    & >64-char colliding keys migrate cleanly for both ratings and web-miss records
+        long_prefix = "9" * 64
+        plugin._remember_douban_rating("db_keep_id", 8.8, "db_newer")
+        plugin.save_data(
+            plugin._DOUBAN_RATING_STORE_KEY,
+            {
+                "db_keep_id": {"rating": 6.1, "updated_at": now - 600, "source": "legacy_older"},
+                long_prefix + "_b": {"rating": 9.3, "updated_at": now + 50, "source": "legacy_long_b"},
+                long_prefix + "_a": {"rating": 7.2, "updated_at": now - 500, "source": "legacy_long_a"},
+            },
+        )
+        miss_prefix = "8" * 64
+        plugin.save_data(
+            plugin._DOUBAN_WEB_MISS_STATE_KEY,
+            {
+                miss_prefix + "_a": now + 30,
+                miss_prefix + "_b": now - 30,
+            },
+        )
+        plugin.init_plugin({
+            "enable": True,
+            "enable_douban": True,
+            "enable_imdb": False,
+            "prewarm_list_cache_on_startup": False,
+        })
+        assert plugin.get_data(plugin._DOUBAN_RATING_STORE_KEY) is None
+        assert plugin.get_data(plugin._DOUBAN_WEB_MISS_STATE_KEY) is None
+        kept = plugin._build_cached_douban_info("db_keep_id")
+        assert kept is not None and kept["rating"]["value"] == 8.8
+        cached = plugin._build_cached_douban_info(long_prefix + "_extra")
+        assert cached is not None and cached["rating"]["value"] == 9.3
+        assert plugin._is_recent_douban_web_miss(miss_prefix + "_extra") is True
+
+        # 2. Failed session.commit() MUST rollback and NOT mutate in-memory caches
+        handle = plugin.get_database()
+        real_session = handle.session
+
+        class _FailCommitSession:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def __enter__(self):
+                self._inner.__enter__()
+                return self
+
+            def __exit__(self, *args):
+                return self._inner.__exit__(*args)
+
+            def __getattr__(self, name):
+                return getattr(self._inner, name)
+
+            def commit(self):
+                raise RuntimeError("simulated db commit error")
+
+        plugin._mark_douban_web_miss("existing_miss")
+        with monkeypatch.context() as mp:
+            mp.setattr(handle, "session", lambda: _FailCommitSession(real_session()))
+            with pytest.raises(RuntimeError, match="simulated db commit error"):
+                plugin._remember_douban_rating("fail_rating_id", 7.5, "bad")
+            with pytest.raises(RuntimeError, match="simulated db commit error"):
+                plugin._mark_douban_web_miss("fail_miss_id")
+            with pytest.raises(RuntimeError, match="simulated db commit error"):
+                plugin._clear_douban_web_miss("existing_miss")
+        assert "fail_rating_id" not in plugin._douban_rating_store
+        assert "fail_miss_id" not in plugin._douban_web_miss_state
+        assert "existing_miss" in plugin._douban_web_miss_state
+
+        # 3. Host missing get_database attribute entirely falls back cleanly (including >64-char keys)
+        class _NoDbPlugin(mod.MultiRatingsRecommend):
+            get_database = None  # type: ignore[assignment]
+
+        plugin_nodb = _NoDbPlugin()
+        fb_long = "7" * 70
+        plugin_nodb.save_data(
+            plugin_nodb._DOUBAN_RATING_STORE_KEY,
+            {
+                fb_long + "1": {"rating": 9.1, "updated_at": now + 20, "source": "newer"},
+                fb_long + "2": {"rating": 6.0, "updated_at": now - 20, "source": "older"},
+            },
+        )
+        plugin_nodb.save_data(
+            plugin_nodb._DOUBAN_WEB_MISS_STATE_KEY,
+            {fb_long + "1": now},
+        )
+        plugin_nodb.init_plugin({
+            "enable": True,
+            "enable_douban": True,
+            "enable_imdb": False,
+            "prewarm_list_cache_on_startup": False,
+        })
+        assert plugin_nodb._build_cached_douban_info(fb_long)["rating"]["value"] == 9.1
+        assert plugin_nodb._is_recent_douban_web_miss(fb_long) is True
+        plugin_nodb._clear_douban_web_miss(fb_long)
+        assert plugin_nodb._is_recent_douban_web_miss(fb_long) is False
+        plugin_nodb._remember_douban_rating("8888888", 8.0, "nodb")
+        assert plugin_nodb.get_data(plugin_nodb._DOUBAN_RATING_STORE_KEY)["8888888"]["rating"] == 8.0
+        plugin_nodb.close()
+    finally:
+        plugin.close()
+        assert plugin._db_ready_engine is None
